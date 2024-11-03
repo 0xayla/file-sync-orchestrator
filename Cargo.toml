@@ -1,0 +1,28 @@
+[package]
+name = "file-sync-orchestrator"
+version = "0.1.0"
+edition = "2021"
+authors = ["Your Name <your.email@example.com>"]
+description = "Automated file synchronization tool with conflict resolution and selective sync patterns"
+license = "MIT"
+repository = "https://github.com/yourusername/file-sync-orchestrator"
+keywords = ["sync", "file-sync", "automation", "conflict-resolution"]
+categories = ["filesystem", "command-line-utilities"]
+
+[dependencies]
+tokio = { version = "1.0", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+clap = { version = "4.0", features = ["derive"] }
+notify = "6.0"
+walkdir = "2.3"
+sha2 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+glob = "0.3"
+thiserror = "1.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[dev-dependencies]
+tempfile = "3.0"
+tokio-test = "0.4"

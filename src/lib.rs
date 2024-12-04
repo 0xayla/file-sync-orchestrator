@@ -1,50 +1,67 @@
+//! File Sync Orchestrator
+//!
+//! An automated file synchronization tool with conflict resolution and selective sync patterns.
+//! Provides real-time directory watching, pattern-based file filtering, and intelligent
+//! conflict detection and resolution strategies.
+
 pub mod config;
 pub mod patterns;
 pub mod conflict;
 pub mod sync;
+pub mod watcher;
 
-pub use config::SyncConfig;
-pub use patterns::{PatternMatcher, SyncPattern};
-pub use conflict::{ConflictResolver, ConflictResolution, FileConflict};
-pub use sync::{FileSynchronizer, SyncPair, SyncOperation};
+// Re-export commonly used types
+pub use config::{SyncConfig, SyncDirection};
+pub use patterns::{PatternMatcher, FilterPattern};
+pub use conflict::{ConflictResolver, ConflictStrategy, ConflictInfo};
+pub use sync::{SyncEngine, SyncError, SyncResult};
+pub use watcher::{DirectoryWatcher, WatchEvent, WatcherError};
 
+/// Main error type for the file sync orchestrator
 #[derive(Debug)]
-pub struct FileSyncOrchestrator {
-    config: SyncConfig,
-    synchronizer: FileSynchronizer,
+pub enum OrchestratorError {
+    Config(String),
+    Sync(SyncError),
+    Watcher(WatcherError),
+    Io(std::io::Error),
 }
 
-impl FileSyncOrchestrator {
-    pub fn new(config: SyncConfig) -> Self {
-        let pattern_matcher = PatternMatcher::from_patterns(&config.include_patterns, &config.exclude_patterns);
-        let conflict_resolver = ConflictResolver::new(config.default_conflict_resolution.clone());
-        let synchronizer = FileSynchronizer::new(pattern_matcher, conflict_resolver);
-        
-        Self {
-            config,
-            synchronizer,
+impl std::fmt::Display for OrchestratorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OrchestratorError::Config(msg) => write!(f, "Configuration error: {}", msg),
+            OrchestratorError::Sync(err) => write!(f, "Sync error: {}", err),
+            OrchestratorError::Watcher(err) => write!(f, "Watcher error: {}", err),
+            OrchestratorError::Io(err) => write!(f, "IO error: {}", err),
         }
     }
+}
 
-    pub fn start_sync(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        println!("Starting file synchronization...");
-        
-        // Add configured sync pairs
-        for pair in &self.config.sync_pairs {
-            self.synchronizer.add_sync_pair(pair.local.clone(), pair.remote.clone());
+impl std::error::Error for OrchestratorError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            OrchestratorError::Sync(err) => Some(err),
+            OrchestratorError::Watcher(err) => Some(err),
+            OrchestratorError::Io(err) => Some(err),
+            _ => None,
         }
-        
-        // Scan for changes
-        self.synchronizer.scan_for_changes()?;
-        
-        // Execute synchronization
-        let operations_count = self.synchronizer.execute_sync()?;
-        println!("Completed {} sync operations", operations_count);
-        
-        Ok(())
     }
+}
 
-    pub fn get_config(&self) -> &SyncConfig {
-        &self.config
+impl From<SyncError> for OrchestratorError {
+    fn from(err: SyncError) -> Self {
+        OrchestratorError::Sync(err)
+    }
+}
+
+impl From<WatcherError> for OrchestratorError {
+    fn from(err: WatcherError) -> Self {
+        OrchestratorError::Watcher(err)
+    }
+}
+
+impl From<std::io::Error> for OrchestratorError {
+    fn from(err: std::io::Error) -> Self {
+        OrchestratorError::Io(err)
     }
 }

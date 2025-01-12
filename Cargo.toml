@@ -2,29 +2,23 @@
 name = "file-sync-orchestrator"
 version = "0.1.0"
 edition = "2021"
-author = "File Sync Team"
+authors = ["Your Name <your.email@example.com>"]
 description = "Automated file synchronization tool with conflict resolution and selective sync patterns"
 license = "MIT"
-keywords = ["sync", "files", "automation", "backup"]
-categories = ["command-line-utilities", "filesystem"]
-
-[[bin]]
-name = "file-sync"
-path = "src/main.rs"
+repository = "https://github.com/yourusername/file-sync-orchestrator"
+keywords = ["file", "sync", "automation", "backup"]
+categories = ["filesystem", "command-line-utilities"]
 
 [dependencies]
-serde = { version = "1.0", features = ["derive"] }
-toml = "0.8"
 notify = "6.0"
 tokio = { version = "1.0", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
 clap = { version = "4.0", features = ["derive"] }
+glob = "0.3"
+sha2 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "1.0"
 log = "0.4"
 env_logger = "0.10"
-anyhow = "1.0"
-glob = "0.3"
-chrono = { version = "0.4", features = ["serde"] }
-sha2 = "0.10"
-filetime = "0.2"
-futures = "0.3"
-tokio-stream = "0.1"
-thiserror = "1.0"
+walkdir = "2.0"

@@ -1,44 +1,29 @@
+use crate::error::SyncError;
+use crate::patterns::FilterPattern;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::time::Duration;
-use crate::error::SyncError;
-use crate::conflict::ConflictStrategy;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncConfig {
     pub source_dir: PathBuf,
     pub target_dir: PathBuf,
-    pub patterns: PatternConfig,
-    pub conflict_resolution: ConflictStrategy,
-    pub watch_config: WatchConfig,
-    pub sync_options: SyncOptions,
+    pub patterns: Vec<FilterPattern>,
+    pub conflict_strategy: ConflictStrategy,
+    pub watch_enabled: bool,
+    pub sync_interval: Option<u64>,
+    pub max_file_size: Option<u64>,
+    pub excluded_extensions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PatternConfig {
-    pub include: Vec<String>,
-    pub exclude: Vec<String>,
-    pub ignore_hidden: bool,
-    pub ignore_case: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WatchConfig {
-    pub enabled: bool,
-    pub debounce_ms: u64,
-    pub recursive: bool,
-    pub ignore_metadata_changes: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncOptions {
-    pub preserve_timestamps: bool,
-    pub preserve_permissions: bool,
-    pub create_backup: bool,
-    pub backup_suffix: String,
-    pub dry_run: bool,
-    pub parallel_transfers: usize,
+pub enum ConflictStrategy {
+    Skip,
+    Overwrite,
+    Prompt,
+    Backup,
 }
 
 impl Default for SyncConfig {
@@ -46,150 +31,157 @@ impl Default for SyncConfig {
         Self {
             source_dir: PathBuf::from("./source"),
             target_dir: PathBuf::from("./target"),
-            patterns: PatternConfig::default(),
-            conflict_resolution: ConflictStrategy::Prompt,
-            watch_config: WatchConfig::default(),
-            sync_options: SyncOptions::default(),
-        }
-    }
-}
-
-impl Default for PatternConfig {
-    fn default() -> Self {
-        Self {
-            include: vec!["*".to_string()],
-            exclude: vec![
-                "*.tmp".to_string(),
-                "*.log".to_string(),
-                ".DS_Store".to_string(),
-                "Thumbs.db".to_string(),
-            ],
-            ignore_hidden: true,
-            ignore_case: false,
-        }
-    }
-}
-
-impl Default for WatchConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            debounce_ms: 300,
-            recursive: true,
-            ignore_metadata_changes: false,
-        }
-    }
-}
-
-impl Default for SyncOptions {
-    fn default() -> Self {
-        Self {
-            preserve_timestamps: true,
-            preserve_permissions: true,
-            create_backup: false,
-            backup_suffix: ".backup".to_string(),
-            dry_run: false,
-            parallel_transfers: 4,
+            patterns: vec![FilterPattern::include("**/*")],
+            conflict_strategy: ConflictStrategy::Skip,
+            watch_enabled: true,
+            sync_interval: Some(30),
+            max_file_size: Some(100 * 1024 * 1024), // 100MB
+            excluded_extensions: vec!["tmp".to_string(), "lock".to_string()],
         }
     }
 }
 
 impl SyncConfig {
-    pub fn from_file(path: &PathBuf) -> Result<Self, SyncError> {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| SyncError::Config(format!("Failed to read config file: {}", e)))?;
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, SyncError> {
+        let content = fs::read_to_string(path)
+            .map_err(|e| SyncError::ConfigError(format!("Failed to read config file: {}", e)))?;
         
-        let config: SyncConfig = toml::from_str(&content)
-            .map_err(|e| SyncError::Config(format!("Failed to parse config: {}", e)))?;
+        let mut config: SyncConfig = toml::from_str(&content)
+            .map_err(|e| SyncError::ConfigError(format!("Invalid TOML format: {}", e)))?;
         
+        config.apply_env_overrides();
+        config.validate()?;
+        
+        Ok(config)
+    }
+    
+    pub fn from_env() -> Result<Self, SyncError> {
+        let mut config = Self::default();
+        config.apply_env_overrides();
         config.validate()?;
         Ok(config)
     }
     
-    pub fn to_file(&self, path: &PathBuf) -> Result<(), SyncError> {
-        let content = toml::to_string_pretty(self)
-            .map_err(|e| SyncError::Config(format!("Failed to serialize config: {}", e)))?;
+    fn apply_env_overrides(&mut self) {
+        if let Ok(source) = env::var("SYNC_SOURCE_DIR") {
+            self.source_dir = PathBuf::from(source);
+        }
         
-        std::fs::write(path, content)
-            .map_err(|e| SyncError::Config(format!("Failed to write config file: {}", e)))?;
+        if let Ok(target) = env::var("SYNC_TARGET_DIR") {
+            self.target_dir = PathBuf::from(target);
+        }
         
-        Ok(())
+        if let Ok(strategy) = env::var("SYNC_CONFLICT_STRATEGY") {
+            match strategy.to_lowercase().as_str() {
+                "skip" => self.conflict_strategy = ConflictStrategy::Skip,
+                "overwrite" => self.conflict_strategy = ConflictStrategy::Overwrite,
+                "prompt" => self.conflict_strategy = ConflictStrategy::Prompt,
+                "backup" => self.conflict_strategy = ConflictStrategy::Backup,
+                _ => {}
+            }
+        }
+        
+        if let Ok(watch) = env::var("SYNC_WATCH_ENABLED") {
+            self.watch_enabled = watch.to_lowercase() == "true";
+        }
+        
+        if let Ok(interval) = env::var("SYNC_INTERVAL") {
+            if let Ok(parsed) = interval.parse() {
+                self.sync_interval = Some(parsed);
+            }
+        }
+        
+        if let Ok(max_size) = env::var("SYNC_MAX_FILE_SIZE") {
+            if let Ok(parsed) = max_size.parse() {
+                self.max_file_size = Some(parsed);
+            }
+        }
     }
     
     pub fn validate(&self) -> Result<(), SyncError> {
         // Validate source directory exists
         if !self.source_dir.exists() {
-            return Err(SyncError::Config(format!(
-                "Source directory does not exist: {:?}", 
-                self.source_dir
-            )));
+            return Err(SyncError::ConfigError(
+                format!("Source directory does not exist: {}", self.source_dir.display())
+            ));
         }
         
         if !self.source_dir.is_dir() {
-            return Err(SyncError::Config(format!(
-                "Source path is not a directory: {:?}", 
-                self.source_dir
-            )));
+            return Err(SyncError::ConfigError(
+                format!("Source path is not a directory: {}", self.source_dir.display())
+            ));
         }
         
         // Validate target directory parent exists
         if let Some(parent) = self.target_dir.parent() {
             if !parent.exists() {
-                return Err(SyncError::Config(format!(
-                    "Target directory parent does not exist: {:?}", 
-                    parent
-                )));
+                return Err(SyncError::ConfigError(
+                    format!("Target directory parent does not exist: {}", parent.display())
+                ));
             }
         }
         
-        // Validate source and target are different
-        if self.source_dir.canonicalize().ok() == self.target_dir.canonicalize().ok() {
-            return Err(SyncError::Config(
-                "Source and target directories cannot be the same".to_string()
+        // Validate patterns
+        if self.patterns.is_empty() {
+            return Err(SyncError::ConfigError(
+                "At least one pattern must be specified".to_string()
             ));
         }
         
-        // Validate patterns are not empty
-        if self.patterns.include.is_empty() {
-            return Err(SyncError::Config(
-                "Include patterns cannot be empty".to_string()
-            ));
+        // Validate sync interval
+        if let Some(interval) = self.sync_interval {
+            if interval == 0 {
+                return Err(SyncError::ConfigError(
+                    "Sync interval must be greater than 0".to_string()
+                ));
+            }
         }
         
-        // Validate watch debounce is reasonable
-        if self.watch_config.debounce_ms > 60000 {
-            return Err(SyncError::Config(
-                "Watch debounce cannot exceed 60 seconds".to_string()
-            ));
-        }
-        
-        // Validate parallel transfers count
-        if self.sync_options.parallel_transfers == 0 || self.sync_options.parallel_transfers > 32 {
-            return Err(SyncError::Config(
-                "Parallel transfers must be between 1 and 32".to_string()
-            ));
+        // Validate max file size
+        if let Some(max_size) = self.max_file_size {
+            if max_size == 0 {
+                return Err(SyncError::ConfigError(
+                    "Max file size must be greater than 0".to_string()
+                ));
+            }
         }
         
         Ok(())
     }
     
-    pub fn debounce_duration(&self) -> Duration {
-        Duration::from_millis(self.watch_config.debounce_ms)
+    pub fn to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), SyncError> {
+        let content = toml::to_string_pretty(self)
+            .map_err(|e| SyncError::ConfigError(format!("Failed to serialize config: {}", e)))?;
+        
+        fs::write(path, content)
+            .map_err(|e| SyncError::ConfigError(format!("Failed to write config file: {}", e)))?;
+        
+        Ok(())
     }
     
-    pub fn merge_with_defaults(&mut self) {
-        let defaults = SyncConfig::default();
+    pub fn get_env_variables(&self) -> HashMap<String, String> {
+        let mut env_vars = HashMap::new();
         
-        if self.patterns.include.is_empty() {
-            self.patterns.include = defaults.patterns.include;
+        env_vars.insert("SYNC_SOURCE_DIR".to_string(), self.source_dir.display().to_string());
+        env_vars.insert("SYNC_TARGET_DIR".to_string(), self.target_dir.display().to_string());
+        env_vars.insert("SYNC_WATCH_ENABLED".to_string(), self.watch_enabled.to_string());
+        
+        let strategy_str = match self.conflict_strategy {
+            ConflictStrategy::Skip => "skip",
+            ConflictStrategy::Overwrite => "overwrite",
+            ConflictStrategy::Prompt => "prompt",
+            ConflictStrategy::Backup => "backup",
+        };
+        env_vars.insert("SYNC_CONFLICT_STRATEGY".to_string(), strategy_str.to_string());
+        
+        if let Some(interval) = self.sync_interval {
+            env_vars.insert("SYNC_INTERVAL".to_string(), interval.to_string());
         }
         
-        if self.patterns.exclude.is_empty() {
-            self.patterns.exclude = defaults.patterns.exclude;
+        if let Some(max_size) = self.max_file_size {
+            env_vars.insert("SYNC_MAX_FILE_SIZE".to_string(), max_size.to_string());
         }
         
-        if self.sync_options.backup_suffix.is_empty() {
-            self.sync_options.backup_suffix = defaults.sync_options.backup_suffix;
-        }
+        env_vars
     }
 }

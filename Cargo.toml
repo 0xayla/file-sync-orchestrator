@@ -2,23 +2,19 @@
 name = "file-sync-orchestrator"
 version = "0.1.0"
 edition = "2021"
-authors = ["Your Name <your.email@example.com>"]
 description = "Automated file synchronization tool with conflict resolution and selective sync patterns"
-license = "MIT"
-repository = "https://github.com/yourusername/file-sync-orchestrator"
-keywords = ["file", "sync", "automation", "backup"]
-categories = ["filesystem", "command-line-utilities"]
 
 [dependencies]
-notify = "6.0"
 tokio = { version = "1.0", features = ["full"] }
+notify = "6.0"
 serde = { version = "1.0", features = ["derive"] }
-toml = "0.8"
+serde_yaml = "0.9"
 clap = { version = "4.0", features = ["derive"] }
-glob = "0.3"
-sha2 = "0.10"
-chrono = { version = "0.4", features = ["serde"] }
-thiserror = "1.0"
 log = "0.4"
 env_logger = "0.10"
-walkdir = "2.0"
+anyhow = "1.0"
+thiserror = "1.0"
+regex = "1.7"
+glob = "0.3"
+sha2 = "0.10"
+walkdir = "2.3"

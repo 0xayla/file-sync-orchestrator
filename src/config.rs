@@ -1,5 +1,5 @@
-use crate::error::SyncError;
-use crate::patterns::FilterPattern;
+use crate::error::{Result, SyncError};
+use crate::patterns::PatternSet;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
@@ -10,59 +10,75 @@ use std::path::{Path, PathBuf};
 pub struct SyncConfig {
     pub source_dir: PathBuf,
     pub target_dir: PathBuf,
-    pub patterns: Vec<FilterPattern>,
+    pub patterns: PatternSet,
     pub conflict_strategy: ConflictStrategy,
     pub watch_enabled: bool,
     pub sync_interval: Option<u64>,
     pub max_file_size: Option<u64>,
-    pub excluded_extensions: Vec<String>,
+    pub backup_enabled: bool,
+    pub backup_dir: Option<PathBuf>,
+    pub log_level: LogLevel,
+    pub parallel_operations: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ConflictStrategy {
     Skip,
     Overwrite,
-    Prompt,
     Backup,
+    Interactive,
+    Timestamp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
 }
 
 impl Default for SyncConfig {
     fn default() -> Self {
         Self {
-            source_dir: PathBuf::from("./source"),
+            source_dir: PathBuf::from("."),
             target_dir: PathBuf::from("./target"),
-            patterns: vec![FilterPattern::include("**/*")],
+            patterns: PatternSet::default(),
             conflict_strategy: ConflictStrategy::Skip,
             watch_enabled: true,
-            sync_interval: Some(30),
+            sync_interval: Some(5000), // 5 seconds
             max_file_size: Some(100 * 1024 * 1024), // 100MB
-            excluded_extensions: vec!["tmp".to_string(), "lock".to_string()],
+            backup_enabled: false,
+            backup_dir: None,
+            log_level: LogLevel::Info,
+            parallel_operations: 4,
         }
     }
 }
 
 impl SyncConfig {
-    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, SyncError> {
-        let content = fs::read_to_string(path)
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let content = fs::read_to_string(path.as_ref())
             .map_err(|e| SyncError::ConfigError(format!("Failed to read config file: {}", e)))?;
         
         let mut config: SyncConfig = toml::from_str(&content)
-            .map_err(|e| SyncError::ConfigError(format!("Invalid TOML format: {}", e)))?;
+            .map_err(|e| SyncError::ConfigError(format!("Invalid config format: {}", e)))?;
         
-        config.apply_env_overrides();
+        config.apply_environment_overrides();
         config.validate()?;
         
         Ok(config)
     }
     
-    pub fn from_env() -> Result<Self, SyncError> {
+    pub fn from_env() -> Result<Self> {
         let mut config = Self::default();
-        config.apply_env_overrides();
+        config.apply_environment_overrides();
         config.validate()?;
         Ok(config)
     }
     
-    fn apply_env_overrides(&mut self) {
+    fn apply_environment_overrides(&mut self) {
         if let Ok(source) = env::var("SYNC_SOURCE_DIR") {
             self.source_dir = PathBuf::from(source);
         }
@@ -72,43 +88,69 @@ impl SyncConfig {
         }
         
         if let Ok(strategy) = env::var("SYNC_CONFLICT_STRATEGY") {
-            match strategy.to_lowercase().as_str() {
-                "skip" => self.conflict_strategy = ConflictStrategy::Skip,
-                "overwrite" => self.conflict_strategy = ConflictStrategy::Overwrite,
-                "prompt" => self.conflict_strategy = ConflictStrategy::Prompt,
-                "backup" => self.conflict_strategy = ConflictStrategy::Backup,
-                _ => {}
-            }
+            self.conflict_strategy = match strategy.to_lowercase().as_str() {
+                "skip" => ConflictStrategy::Skip,
+                "overwrite" => ConflictStrategy::Overwrite,
+                "backup" => ConflictStrategy::Backup,
+                "interactive" => ConflictStrategy::Interactive,
+                "timestamp" => ConflictStrategy::Timestamp,
+                _ => self.conflict_strategy.clone(),
+            };
         }
         
         if let Ok(watch) = env::var("SYNC_WATCH_ENABLED") {
-            self.watch_enabled = watch.to_lowercase() == "true";
+            self.watch_enabled = watch.parse().unwrap_or(self.watch_enabled);
         }
         
         if let Ok(interval) = env::var("SYNC_INTERVAL") {
-            if let Ok(parsed) = interval.parse() {
-                self.sync_interval = Some(parsed);
+            if let Ok(val) = interval.parse() {
+                self.sync_interval = Some(val);
             }
         }
         
         if let Ok(max_size) = env::var("SYNC_MAX_FILE_SIZE") {
-            if let Ok(parsed) = max_size.parse() {
-                self.max_file_size = Some(parsed);
+            if let Ok(val) = max_size.parse() {
+                self.max_file_size = Some(val);
+            }
+        }
+        
+        if let Ok(backup) = env::var("SYNC_BACKUP_ENABLED") {
+            self.backup_enabled = backup.parse().unwrap_or(self.backup_enabled);
+        }
+        
+        if let Ok(backup_dir) = env::var("SYNC_BACKUP_DIR") {
+            self.backup_dir = Some(PathBuf::from(backup_dir));
+        }
+        
+        if let Ok(log_level) = env::var("SYNC_LOG_LEVEL") {
+            self.log_level = match log_level.to_lowercase().as_str() {
+                "error" => LogLevel::Error,
+                "warn" => LogLevel::Warn,
+                "info" => LogLevel::Info,
+                "debug" => LogLevel::Debug,
+                "trace" => LogLevel::Trace,
+                _ => self.log_level.clone(),
+            };
+        }
+        
+        if let Ok(parallel) = env::var("SYNC_PARALLEL_OPERATIONS") {
+            if let Ok(val) = parallel.parse() {
+                self.parallel_operations = val;
             }
         }
     }
     
-    pub fn validate(&self) -> Result<(), SyncError> {
+    pub fn validate(&self) -> Result<()> {
         // Validate source directory exists
         if !self.source_dir.exists() {
             return Err(SyncError::ConfigError(
-                format!("Source directory does not exist: {}", self.source_dir.display())
+                format!("Source directory does not exist: {:?}", self.source_dir)
             ));
         }
         
         if !self.source_dir.is_dir() {
             return Err(SyncError::ConfigError(
-                format!("Source path is not a directory: {}", self.source_dir.display())
+                format!("Source path is not a directory: {:?}", self.source_dir)
             ));
         }
         
@@ -116,32 +158,48 @@ impl SyncConfig {
         if let Some(parent) = self.target_dir.parent() {
             if !parent.exists() {
                 return Err(SyncError::ConfigError(
-                    format!("Target directory parent does not exist: {}", parent.display())
+                    format!("Target directory parent does not exist: {:?}", parent)
                 ));
             }
         }
         
-        // Validate patterns
-        if self.patterns.is_empty() {
+        // Validate backup directory if backup is enabled
+        if self.backup_enabled {
+            if self.backup_dir.is_none() {
+                return Err(SyncError::ConfigError(
+                    "Backup directory must be specified when backup is enabled".to_string()
+                ));
+            }
+            
+            if let Some(backup_dir) = &self.backup_dir {
+                if let Some(parent) = backup_dir.parent() {
+                    if !parent.exists() {
+                        return Err(SyncError::ConfigError(
+                            format!("Backup directory parent does not exist: {:?}", parent)
+                        ));
+                    }
+                }
+            }
+        }
+        
+        // Validate parallel operations count
+        if self.parallel_operations == 0 {
             return Err(SyncError::ConfigError(
-                "At least one pattern must be specified".to_string()
+                "Parallel operations count must be greater than 0".to_string()
             ));
         }
         
-        // Validate sync interval
-        if let Some(interval) = self.sync_interval {
-            if interval == 0 {
-                return Err(SyncError::ConfigError(
-                    "Sync interval must be greater than 0".to_string()
-                ));
-            }
+        if self.parallel_operations > 32 {
+            return Err(SyncError::ConfigError(
+                "Parallel operations count should not exceed 32".to_string()
+            ));
         }
         
-        // Validate max file size
-        if let Some(max_size) = self.max_file_size {
-            if max_size == 0 {
+        // Validate sync interval if specified
+        if let Some(interval) = self.sync_interval {
+            if interval < 1000 {
                 return Err(SyncError::ConfigError(
-                    "Max file size must be greater than 0".to_string()
+                    "Sync interval must be at least 1000ms".to_string()
                 ));
             }
         }
@@ -149,39 +207,38 @@ impl SyncConfig {
         Ok(())
     }
     
-    pub fn to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), SyncError> {
+    pub fn to_file<P: AsRef<Path>>(&self, path: P) -> Result<()> {
         let content = toml::to_string_pretty(self)
             .map_err(|e| SyncError::ConfigError(format!("Failed to serialize config: {}", e)))?;
         
-        fs::write(path, content)
+        fs::write(path.as_ref(), content)
             .map_err(|e| SyncError::ConfigError(format!("Failed to write config file: {}", e)))?;
         
         Ok(())
     }
     
-    pub fn get_env_variables(&self) -> HashMap<String, String> {
-        let mut env_vars = HashMap::new();
+    pub fn get_environment_info() -> HashMap<String, String> {
+        let mut info = HashMap::new();
         
-        env_vars.insert("SYNC_SOURCE_DIR".to_string(), self.source_dir.display().to_string());
-        env_vars.insert("SYNC_TARGET_DIR".to_string(), self.target_dir.display().to_string());
-        env_vars.insert("SYNC_WATCH_ENABLED".to_string(), self.watch_enabled.to_string());
+        let env_vars = [
+            "SYNC_SOURCE_DIR",
+            "SYNC_TARGET_DIR",
+            "SYNC_CONFLICT_STRATEGY",
+            "SYNC_WATCH_ENABLED",
+            "SYNC_INTERVAL",
+            "SYNC_MAX_FILE_SIZE",
+            "SYNC_BACKUP_ENABLED",
+            "SYNC_BACKUP_DIR",
+            "SYNC_LOG_LEVEL",
+            "SYNC_PARALLEL_OPERATIONS",
+        ];
         
-        let strategy_str = match self.conflict_strategy {
-            ConflictStrategy::Skip => "skip",
-            ConflictStrategy::Overwrite => "overwrite",
-            ConflictStrategy::Prompt => "prompt",
-            ConflictStrategy::Backup => "backup",
-        };
-        env_vars.insert("SYNC_CONFLICT_STRATEGY".to_string(), strategy_str.to_string());
-        
-        if let Some(interval) = self.sync_interval {
-            env_vars.insert("SYNC_INTERVAL".to_string(), interval.to_string());
+        for var in &env_vars {
+            if let Ok(value) = env::var(var) {
+                info.insert(var.to_string(), value);
+            }
         }
         
-        if let Some(max_size) = self.max_file_size {
-            env_vars.insert("SYNC_MAX_FILE_SIZE".to_string(), max_size.to_string());
-        }
-        
-        env_vars
+        info
     }
 }

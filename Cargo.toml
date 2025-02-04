@@ -3,18 +3,27 @@ name = "file-sync-orchestrator"
 version = "0.1.0"
 edition = "2021"
 description = "Automated file synchronization tool with conflict resolution and selective sync patterns"
+authors = ["File Sync Team <team@filesync.dev>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/filesync/orchestrator"
+keywords = ["sync", "files", "automation", "backup"]
+categories = ["filesystem", "command-line-utilities"]
 
 [dependencies]
-tokio = { version = "1.0", features = ["full"] }
-notify = "6.0"
 serde = { version = "1.0", features = ["derive"] }
-serde_yaml = "0.9"
+toml = "0.8"
+notify = "6.0"
 clap = { version = "4.0", features = ["derive"] }
 log = "0.4"
 env_logger = "0.10"
-anyhow = "1.0"
+tokio = { version = "1.0", features = ["full"] }
+futures = "0.3"
+regex = "1.0"
+globset = "0.4"
 thiserror = "1.0"
-regex = "1.7"
-glob = "0.3"
+chrono = { version = "0.4", features = ["serde"] }
 sha2 = "0.10"
-walkdir = "2.3"
+hex = "0.4"
+walkdir = "2.0"
+rayon = "1.7"
+dashmap = "5.0"

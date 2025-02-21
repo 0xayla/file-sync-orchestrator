@@ -1,186 +1,183 @@
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
-use thiserror::Error;
+use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
+use crate::error::{SyncError, SyncResult};
 
-#[derive(Error, Debug)]
-pub enum ConfigError {
-    #[error("Configuration file not found: {0}")]
-    FileNotFound(String),
-    #[error("Failed to parse configuration: {0}")]
-    ParseError(String),
-    #[error("Invalid configuration: {0}")]
-    ValidationError(String),
-    #[error("IO error: {0}")]
-    IoError(#[from] std::io::Error),
-}
-
+/// Configuration for file synchronization operations
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncConfig {
-    pub source: PathBuf,
-    pub destination: PathBuf,
-    pub patterns: Vec<String>,
+    /// Source directory to sync from
+    pub source_dir: PathBuf,
+    /// Target directory to sync to
+    pub target_dir: PathBuf,
+    /// Include patterns for file filtering
+    pub include_patterns: Vec<String>,
+    /// Exclude patterns for file filtering
     pub exclude_patterns: Vec<String>,
-    pub conflict_resolution: ConflictResolution,
-    pub watch_enabled: bool,
-    pub sync_interval_seconds: Option<u64>,
-    pub max_file_size_mb: Option<u64>,
+    /// Conflict resolution strategy
+    pub conflict_resolution: ConflictStrategy,
+    /// Whether to enable recursive synchronization
+    pub recursive: bool,
+    /// Whether to follow symbolic links
+    pub follow_symlinks: bool,
+    /// Maximum file size to sync (in bytes, None for unlimited)
+    pub max_file_size: Option<u64>,
+    /// File operation timeout in seconds
+    pub timeout_seconds: u64,
+    /// Whether to preserve file timestamps
+    pub preserve_timestamps: bool,
+    /// Whether to preserve file permissions
     pub preserve_permissions: bool,
-    pub dry_run: bool,
+    /// Custom sync options
+    pub custom_options: HashMap<String, String>,
 }
 
+/// Conflict resolution strategies
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConflictResolution {
-    SourceWins,
-    DestinationWins,
-    Newer,
-    Prompt,
+pub enum ConflictStrategy {
+    /// Overwrite target with source
+    OverwriteTarget,
+    /// Skip conflicted files
     Skip,
+    /// Keep both files with suffix
+    KeepBoth,
+    /// Use newest file based on modification time
+    UseNewest,
+    /// Use largest file based on size
+    UseLargest,
+    /// Prompt user for resolution (interactive mode)
+    Prompt,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Config {
-    pub sync: SyncConfig,
-    pub logging: LoggingConfig,
-    pub advanced: AdvancedConfig,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LoggingConfig {
-    pub level: String,
-    pub file: Option<PathBuf>,
-    pub console: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AdvancedConfig {
-    pub worker_threads: Option<usize>,
-    pub buffer_size: Option<usize>,
-    pub retry_attempts: u32,
-    pub retry_delay_ms: u64,
-}
-
-impl Default for Config {
+impl Default for SyncConfig {
     fn default() -> Self {
         Self {
-            sync: SyncConfig {
-                source: PathBuf::from("./source"),
-                destination: PathBuf::from("./destination"),
-                patterns: vec!["*".to_string()],
-                exclude_patterns: vec![".git/**".to_string(), "*.tmp".to_string()],
-                conflict_resolution: ConflictResolution::Newer,
-                watch_enabled: true,
-                sync_interval_seconds: Some(60),
-                max_file_size_mb: Some(100),
-                preserve_permissions: true,
-                dry_run: false,
-            },
-            logging: LoggingConfig {
-                level: "info".to_string(),
-                file: None,
-                console: true,
-            },
-            advanced: AdvancedConfig {
-                worker_threads: None,
-                buffer_size: Some(8192),
-                retry_attempts: 3,
-                retry_delay_ms: 1000,
-            },
+            source_dir: PathBuf::from("./source"),
+            target_dir: PathBuf::from("./target"),
+            include_patterns: vec!["*".to_string()],
+            exclude_patterns: vec![],
+            conflict_resolution: ConflictStrategy::Skip,
+            recursive: true,
+            follow_symlinks: false,
+            max_file_size: None,
+            timeout_seconds: 30,
+            preserve_timestamps: true,
+            preserve_permissions: true,
+            custom_options: HashMap::new(),
         }
     }
 }
 
-impl Config {
-    pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
-        let path = path.as_ref();
-        if !path.exists() {
-            return Err(ConfigError::FileNotFound(path.to_string_lossy().to_string()));
+impl SyncConfig {
+    /// Create a new configuration with source and target directories
+    pub fn new<P: Into<PathBuf>>(source: P, target: P) -> Self {
+        Self {
+            source_dir: source.into(),
+            target_dir: target.into(),
+            ..Default::default()
         }
-
-        let content = fs::read_to_string(path)?;
-        let mut config: Config = toml::from_str(&content)
-            .map_err(|e| ConfigError::ParseError(e.to_string()))?;
-
-        // Apply environment variable overrides
-        config.apply_env_overrides();
-        config.validate()?;
-
-        Ok(config)
     }
 
-    pub fn load_from_env() -> Self {
-        let mut config = Config::default();
-        config.apply_env_overrides();
-        config
-    }
+    /// Validate the configuration
+    pub fn validate(&self) -> SyncResult<()> {
+        // Check if source directory exists
+        if !self.source_dir.exists() {
+            return Err(SyncError::config(format!(
+                "Source directory does not exist: {}",
+                self.source_dir.display()
+            )));
+        }
 
-    fn apply_env_overrides(&mut self) {
-        if let Ok(source) = env::var("FILESYNC_SOURCE") {
-            self.sync.source = PathBuf::from(source);
+        // Check if source is a directory
+        if !self.source_dir.is_dir() {
+            return Err(SyncError::config(format!(
+                "Source path is not a directory: {}",
+                self.source_dir.display()
+            )));
         }
-        if let Ok(dest) = env::var("FILESYNC_DESTINATION") {
-            self.sync.destination = PathBuf::from(dest);
+
+        // Validate patterns
+        if self.include_patterns.is_empty() {
+            return Err(SyncError::config(
+                "At least one include pattern must be specified".to_string()
+            ));
         }
-        if let Ok(level) = env::var("FILESYNC_LOG_LEVEL") {
-            self.logging.level = level;
+
+        // Validate timeout
+        if self.timeout_seconds == 0 {
+            return Err(SyncError::config(
+                "Timeout must be greater than 0".to_string()
+            ));
         }
-        if let Ok(dry_run) = env::var("FILESYNC_DRY_RUN") {
-            self.sync.dry_run = dry_run.to_lowercase() == "true";
-        }
-        if let Ok(watch) = env::var("FILESYNC_WATCH_ENABLED") {
-            self.sync.watch_enabled = watch.to_lowercase() == "true";
-        }
-        if let Ok(resolution) = env::var("FILESYNC_CONFLICT_RESOLUTION") {
-            match resolution.to_lowercase().as_str() {
-                "source_wins" => self.sync.conflict_resolution = ConflictResolution::SourceWins,
-                "destination_wins" => self.sync.conflict_resolution = ConflictResolution::DestinationWins,
-                "newer" => self.sync.conflict_resolution = ConflictResolution::Newer,
-                "prompt" => self.sync.conflict_resolution = ConflictResolution::Prompt,
-                "skip" => self.sync.conflict_resolution = ConflictResolution::Skip,
-                _ => {}
+
+        // Validate max file size
+        if let Some(max_size) = self.max_file_size {
+            if max_size == 0 {
+                return Err(SyncError::config(
+                    "Max file size must be greater than 0 if specified".to_string()
+                ));
             }
-        }
-    }
-
-    pub fn validate(&self) -> Result<(), ConfigError> {
-        // Validate paths exist or can be created
-        if !self.sync.source.exists() {
-            return Err(ConfigError::ValidationError(
-                format!("Source path does not exist: {}", self.sync.source.display())
-            ));
-        }
-
-        // Validate logging level
-        match self.logging.level.to_lowercase().as_str() {
-            "trace" | "debug" | "info" | "warn" | "error" => {},
-            _ => return Err(ConfigError::ValidationError(
-                format!("Invalid log level: {}", self.logging.level)
-            )),
-        }
-
-        // Validate numeric values
-        if self.advanced.retry_attempts == 0 {
-            return Err(ConfigError::ValidationError(
-                "Retry attempts must be greater than 0".to_string()
-            ));
-        }
-
-        if self.advanced.retry_delay_ms == 0 {
-            return Err(ConfigError::ValidationError(
-                "Retry delay must be greater than 0".to_string()
-            ));
         }
 
         Ok(())
     }
 
-    pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), ConfigError> {
+    /// Set include patterns
+    pub fn with_include_patterns(mut self, patterns: Vec<String>) -> Self {
+        self.include_patterns = patterns;
+        self
+    }
+
+    /// Set exclude patterns
+    pub fn with_exclude_patterns(mut self, patterns: Vec<String>) -> Self {
+        self.exclude_patterns = patterns;
+        self
+    }
+
+    /// Set conflict resolution strategy
+    pub fn with_conflict_strategy(mut self, strategy: ConflictStrategy) -> Self {
+        self.conflict_resolution = strategy;
+        self
+    }
+
+    /// Enable or disable recursive synchronization
+    pub fn with_recursive(mut self, recursive: bool) -> Self {
+        self.recursive = recursive;
+        self
+    }
+
+    /// Set maximum file size limit
+    pub fn with_max_file_size(mut self, max_size: Option<u64>) -> Self {
+        self.max_file_size = max_size;
+        self
+    }
+
+    /// Set operation timeout
+    pub fn with_timeout(mut self, timeout_seconds: u64) -> Self {
+        self.timeout_seconds = timeout_seconds;
+        self
+    }
+
+    /// Load configuration from file
+    pub fn load_from_file<P: AsRef<std::path::Path>>(path: P) -> SyncResult<Self> {
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| SyncError::config(format!("Failed to read config file: {}", e)))?;
+        
+        let config: SyncConfig = toml::from_str(&content)
+            .map_err(|e| SyncError::config(format!("Failed to parse config file: {}", e)))?;
+        
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Save configuration to file
+    pub fn save_to_file<P: AsRef<std::path::Path>>(&self, path: P) -> SyncResult<()> {
         let content = toml::to_string_pretty(self)
-            .map_err(|e| ConfigError::ParseError(e.to_string()))?;
-        fs::write(path, content)?;
+            .map_err(|e| SyncError::config(format!("Failed to serialize config: {}", e)))?;
+        
+        std::fs::write(path, content)
+            .map_err(|e| SyncError::config(format!("Failed to write config file: {}", e)))?;
+        
         Ok(())
     }
 }

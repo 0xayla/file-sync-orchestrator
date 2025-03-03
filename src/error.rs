@@ -2,67 +2,79 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-/// Custom result type for file sync operations
-pub type SyncResult<T> = Result<T, SyncError>;
-
-/// Comprehensive error types for file synchronization operations
+/// Custom error types for the file sync orchestrator
 #[derive(Debug)]
 pub enum SyncError {
-    /// IO operation failed
-    Io(io::Error),
-    /// Configuration error
-    Config(String),
-    /// Pattern matching error
-    Pattern(String),
-    /// Conflict resolution error
-    Conflict {
-        path: PathBuf,
-        reason: String,
-    },
-    /// File operation error
-    FileOp {
-        path: PathBuf,
+    /// I/O errors (file operations, permissions, etc.)
+    Io {
+        source: io::Error,
+        path: Option<PathBuf>,
         operation: String,
-        source: Box<dyn std::error::Error + Send + Sync>,
     },
-    /// Watcher error
-    Watcher(String),
-    /// Metadata error
-    Metadata {
-        path: PathBuf,
+    /// Configuration-related errors
+    Config {
+        message: String,
+        field: Option<String>,
+    },
+    /// Pattern matching and filtering errors
+    Pattern {
+        pattern: String,
         reason: String,
     },
-    /// Permission denied
-    PermissionDenied(PathBuf),
-    /// Path does not exist
-    PathNotFound(PathBuf),
-    /// Invalid sync state
-    InvalidState(String),
+    /// File conflict resolution errors
+    Conflict {
+        file_path: PathBuf,
+        conflict_type: String,
+        message: String,
+    },
+    /// File watching and event handling errors
+    Watcher {
+        source: Box<dyn std::error::Error + Send + Sync>,
+        path: Option<PathBuf>,
+    },
+    /// Synchronization operation errors
+    Sync {
+        source_path: PathBuf,
+        dest_path: PathBuf,
+        operation: String,
+        reason: String,
+    },
 }
 
 impl fmt::Display for SyncError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SyncError::Io(err) => write!(f, "IO error: {}", err),
-            SyncError::Config(msg) => write!(f, "Configuration error: {}", msg),
-            SyncError::Pattern(msg) => write!(f, "Pattern error: {}", msg),
-            SyncError::Conflict { path, reason } => {
-                write!(f, "Conflict at {}: {}", path.display(), reason)
+            SyncError::Io { source, path, operation } => {
+                write!(f, "IO error during {}: {}", operation, source)?;
+                if let Some(path) = path {
+                    write!(f, " (path: {})", path.display())?;
+                }
+                Ok(())
             }
-            SyncError::FileOp { path, operation, source } => {
-                write!(f, "File operation '{}' failed at {}: {}", operation, path.display(), source)
+            SyncError::Config { message, field } => {
+                write!(f, "Configuration error: {}", message)?;
+                if let Some(field) = field {
+                    write!(f, " (field: {})", field)?;
+                }
+                Ok(())
             }
-            SyncError::Watcher(msg) => write!(f, "Watcher error: {}", msg),
-            SyncError::Metadata { path, reason } => {
-                write!(f, "Metadata error at {}: {}", path.display(), reason)
+            SyncError::Pattern { pattern, reason } => {
+                write!(f, "Pattern error for '{}': {}", pattern, reason)
             }
-            SyncError::PermissionDenied(path) => {
-                write!(f, "Permission denied: {}", path.display())
+            SyncError::Conflict { file_path, conflict_type, message } => {
+                write!(f, "Conflict ({}) in {}: {}", conflict_type, file_path.display(), message)
             }
-            SyncError::PathNotFound(path) => {
-                write!(f, "Path not found: {}", path.display())
+            SyncError::Watcher { source, path } => {
+                write!(f, "Watcher error: {}", source)?;
+                if let Some(path) = path {
+                    write!(f, " (path: {})", path.display())?;
+                }
+                Ok(())
             }
-            SyncError::InvalidState(msg) => write!(f, "Invalid state: {}", msg),
+            SyncError::Sync { source_path, dest_path, operation, reason } => {
+                write!(f, "Sync error during {} from {} to {}: {}", 
+                       operation, source_path.display(), dest_path.display(), reason)
+            }
         }
     }
 }
@@ -70,78 +82,47 @@ impl fmt::Display for SyncError {
 impl std::error::Error for SyncError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            SyncError::Io(err) => Some(err),
-            SyncError::FileOp { source, .. } => Some(source.as_ref()),
+            SyncError::Io { source, .. } => Some(source),
+            SyncError::Watcher { source, .. } => Some(source.as_ref()),
             _ => None,
         }
     }
 }
 
 impl From<io::Error> for SyncError {
-    fn from(err: io::Error) -> Self {
-        match err.kind() {
-            io::ErrorKind::PermissionDenied => {
-                // Try to extract path from error if available
-                SyncError::Io(err)
-            }
-            io::ErrorKind::NotFound => SyncError::Io(err),
-            _ => SyncError::Io(err),
+    fn from(error: io::Error) -> Self {
+        SyncError::Io {
+            source: error,
+            path: None,
+            operation: "unknown".to_string(),
         }
     }
 }
 
-/// Helper functions for creating specific error types
-impl SyncError {
-    pub fn config<S: Into<String>>(msg: S) -> Self {
-        SyncError::Config(msg.into())
+/// Result type alias for sync operations
+pub type SyncResult<T> = Result<T, SyncError>;
+
+/// Helper trait to add context to errors
+pub trait ErrorContext<T> {
+    fn with_path_context(self, path: PathBuf, operation: &str) -> SyncResult<T>;
+    fn with_sync_context(self, source: PathBuf, dest: PathBuf, operation: &str) -> SyncResult<T>;
+}
+
+impl<T> ErrorContext<T> for Result<T, io::Error> {
+    fn with_path_context(self, path: PathBuf, operation: &str) -> SyncResult<T> {
+        self.map_err(|e| SyncError::Io {
+            source: e,
+            path: Some(path),
+            operation: operation.to_string(),
+        })
     }
 
-    pub fn pattern<S: Into<String>>(msg: S) -> Self {
-        SyncError::Pattern(msg.into())
-    }
-
-    pub fn conflict<P: Into<PathBuf>, S: Into<String>>(path: P, reason: S) -> Self {
-        SyncError::Conflict {
-            path: path.into(),
-            reason: reason.into(),
-        }
-    }
-
-    pub fn file_op<P: Into<PathBuf>, S: Into<String>, E>(
-        path: P,
-        operation: S,
-        source: E,
-    ) -> Self
-    where
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        SyncError::FileOp {
-            path: path.into(),
-            operation: operation.into(),
-            source: Box::new(source),
-        }
-    }
-
-    pub fn watcher<S: Into<String>>(msg: S) -> Self {
-        SyncError::Watcher(msg.into())
-    }
-
-    pub fn metadata<P: Into<PathBuf>, S: Into<String>>(path: P, reason: S) -> Self {
-        SyncError::Metadata {
-            path: path.into(),
-            reason: reason.into(),
-        }
-    }
-
-    pub fn permission_denied<P: Into<PathBuf>>(path: P) -> Self {
-        SyncError::PermissionDenied(path.into())
-    }
-
-    pub fn path_not_found<P: Into<PathBuf>>(path: P) -> Self {
-        SyncError::PathNotFound(path.into())
-    }
-
-    pub fn invalid_state<S: Into<String>>(msg: S) -> Self {
-        SyncError::InvalidState(msg.into())
+    fn with_sync_context(self, source: PathBuf, dest: PathBuf, operation: &str) -> SyncResult<T> {
+        self.map_err(|e| SyncError::Sync {
+            source_path: source,
+            dest_path: dest,
+            operation: operation.to_string(),
+            reason: e.to_string(),
+        })
     }
 }

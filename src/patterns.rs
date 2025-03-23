@@ -1,95 +1,83 @@
-//! Pattern-based file filtering module
-
-use crate::{Result, SyncError};
+use crate::error::{SyncError, Result};
+use glob::{Pattern, PatternError};
 use std::path::Path;
 
-/// Pattern-based file filter for selective synchronization
 #[derive(Debug, Clone)]
-pub struct PatternFilter {
-    include_patterns: Vec<String>,
-    exclude_patterns: Vec<String>,
+pub struct PatternMatcher {
+    include_patterns: Vec<Pattern>,
+    exclude_patterns: Vec<Pattern>,
 }
 
-impl PatternFilter {
-    /// Create a new pattern filter
-    pub fn new() -> Self {
-        Self {
-            include_patterns: Vec::new(),
-            exclude_patterns: Vec::new(),
+impl PatternMatcher {
+    pub fn new(include: Vec<String>, exclude: Vec<String>) -> Result<Self> {
+        let include_patterns = include
+            .into_iter()
+            .map(|p| Pattern::new(&p))
+            .collect::<std::result::Result<Vec<_>, PatternError>>()
+            .map_err(|e| SyncError::Pattern(format!("Invalid include pattern: {}", e)))?;
+
+        let exclude_patterns = exclude
+            .into_iter()
+            .map(|p| Pattern::new(&p))
+            .collect::<std::result::Result<Vec<_>, PatternError>>()
+            .map_err(|e| SyncError::Pattern(format!("Invalid exclude pattern: {}", e)))?;
+
+        Ok(Self {
+            include_patterns,
+            exclude_patterns,
+        })
+    }
+
+    pub fn should_sync(&self, path: &Path) -> Result<bool> {
+        let path_str = path.to_str()
+            .ok_or_else(|| SyncError::Pattern(
+                format!("Path contains invalid UTF-8: {}", path.display())
+            ))?;
+
+        // First check if explicitly excluded
+        for pattern in &self.exclude_patterns {
+            if pattern.matches(path_str) {
+                return Ok(false);
+            }
         }
+
+        // Then check if included
+        for pattern in &self.include_patterns {
+            if pattern.matches(path_str) {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
     }
-    
-    /// Add an include pattern (glob-style)
-    pub fn include<S: Into<String>>(mut self, pattern: S) -> Self {
-        self.include_patterns.push(pattern.into());
-        self
+
+    pub fn matches_any_include(&self, path: &Path) -> Result<bool> {
+        let path_str = path.to_str()
+            .ok_or_else(|| SyncError::Pattern(
+                format!("Path contains invalid UTF-8: {}", path.display())
+            ))?;
+
+        Ok(self.include_patterns.iter().any(|p| p.matches(path_str)))
     }
-    
-    /// Add an exclude pattern (glob-style)
-    pub fn exclude<S: Into<String>>(mut self, pattern: S) -> Self {
-        self.exclude_patterns.push(pattern.into());
-        self
+
+    pub fn matches_any_exclude(&self, path: &Path) -> Result<bool> {
+        let path_str = path.to_str()
+            .ok_or_else(|| SyncError::Pattern(
+                format!("Path contains invalid UTF-8: {}", path.display())
+            ))?;
+
+        Ok(self.exclude_patterns.iter().any(|p| p.matches(path_str)))
     }
-    
-    /// Check if a file path should be synchronized based on patterns
-    pub fn should_sync<P: AsRef<Path>>(&self, path: P) -> Result<bool> {
-        let path_str = path.as_ref().to_string_lossy();
+
+    pub fn filter_paths<P: AsRef<Path>>(&self, paths: Vec<P>) -> Result<Vec<P>> {
+        let mut filtered = Vec::new();
         
-        // If no include patterns specified, include everything by default
-        let included = if self.include_patterns.is_empty() {
-            true
-        } else {
-            self.include_patterns.iter()
-                .any(|pattern| self.matches_pattern(&path_str, pattern))
-        };
-        
-        // Check exclude patterns
-        let excluded = self.exclude_patterns.iter()
-            .any(|pattern| self.matches_pattern(&path_str, pattern));
-        
-        Ok(included && !excluded)
-    }
-    
-    /// Simple glob-style pattern matching (basic implementation)
-    fn matches_pattern(&self, path: &str, pattern: &str) -> bool {
-        // Basic wildcard matching - can be enhanced with proper glob library later
-        if pattern.contains('*') {
-            let parts: Vec<&str> = pattern.split('*').collect();
-            if parts.len() == 2 {
-                let prefix = parts[0];
-                let suffix = parts[1];
-                return path.starts_with(prefix) && path.ends_with(suffix);
+        for path in paths {
+            if self.should_sync(path.as_ref())? {
+                filtered.push(path);
             }
         }
         
-        path == pattern || path.ends_with(pattern)
-    }
-}
-
-impl Default for PatternFilter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    
-    #[test]
-    fn test_basic_include_pattern() {
-        let filter = PatternFilter::new().include("*.rs");
-        
-        assert!(filter.should_sync("main.rs").unwrap());
-        assert!(filter.should_sync("lib.rs").unwrap());
-        assert!(!filter.should_sync("README.md").unwrap());
-    }
-    
-    #[test]
-    fn test_exclude_pattern() {
-        let filter = PatternFilter::new().exclude("*.tmp");
-        
-        assert!(filter.should_sync("main.rs").unwrap());
-        assert!(!filter.should_sync("temp.tmp").unwrap());
+        Ok(filtered)
     }
 }

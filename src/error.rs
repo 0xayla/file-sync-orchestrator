@@ -1,6 +1,5 @@
 use std::fmt;
 use std::io;
-use std::error::Error;
 
 #[derive(Debug, Clone)]
 pub enum SyncError {
@@ -9,119 +8,63 @@ pub enum SyncError {
     PatternError(String),
     ConflictError(String),
     ValidationError(String),
-    FileNotFound(String),
-    PermissionDenied(String),
-    InvalidPath(String),
     WatchError(String),
+    ChannelError(String),
+    LockError(String),
+    InitializationError(String),
     MetadataError(String),
     HistoryError(String),
+    ChecksumError(String),
 }
 
 impl fmt::Display for SyncError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            SyncError::IoError(msg) => write!(f, "IO error: {}", msg),
-            SyncError::ConfigError(msg) => write!(f, "Configuration error: {}", msg),
-            SyncError::PatternError(msg) => write!(f, "Pattern error: {}", msg),
-            SyncError::ConflictError(msg) => write!(f, "Conflict error: {}", msg),
-            SyncError::ValidationError(msg) => write!(f, "Validation error: {}", msg),
-            SyncError::FileNotFound(msg) => write!(f, "File not found: {}", msg),
-            SyncError::PermissionDenied(msg) => write!(f, "Permission denied: {}", msg),
-            SyncError::InvalidPath(msg) => write!(f, "Invalid path: {}", msg),
-            SyncError::WatchError(msg) => write!(f, "Watch error: {}", msg),
-            SyncError::MetadataError(msg) => write!(f, "Metadata error: {}", msg),
-            SyncError::HistoryError(msg) => write!(f, "History error: {}", msg),
+            SyncError::IoError(msg) => write!(f, "IO Error: {}", msg),
+            SyncError::ConfigError(msg) => write!(f, "Configuration Error: {}", msg),
+            SyncError::PatternError(msg) => write!(f, "Pattern Error: {}", msg),
+            SyncError::ConflictError(msg) => write!(f, "Conflict Error: {}", msg),
+            SyncError::ValidationError(msg) => write!(f, "Validation Error: {}", msg),
+            SyncError::WatchError(msg) => write!(f, "Watch Error: {}", msg),
+            SyncError::ChannelError(msg) => write!(f, "Channel Error: {}", msg),
+            SyncError::LockError(msg) => write!(f, "Lock Error: {}", msg),
+            SyncError::InitializationError(msg) => write!(f, "Initialization Error: {}", msg),
+            SyncError::MetadataError(msg) => write!(f, "Metadata Error: {}", msg),
+            SyncError::HistoryError(msg) => write!(f, "History Error: {}", msg),
+            SyncError::ChecksumError(msg) => write!(f, "Checksum Error: {}", msg),
         }
     }
 }
 
-impl Error for SyncError {}
+impl std::error::Error for SyncError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        None
+    }
+}
 
 impl From<io::Error> for SyncError {
-    fn from(error: io::Error) -> Self {
-        match error.kind() {
-            io::ErrorKind::NotFound => SyncError::FileNotFound(error.to_string()),
-            io::ErrorKind::PermissionDenied => SyncError::PermissionDenied(error.to_string()),
-            _ => SyncError::IoError(error.to_string()),
-        }
+    fn from(err: io::Error) -> Self {
+        SyncError::IoError(err.to_string())
     }
 }
 
 impl From<serde_json::Error> for SyncError {
-    fn from(error: serde_json::Error) -> Self {
-        SyncError::ConfigError(format!("JSON serialization error: {}", error))
+    fn from(err: serde_json::Error) -> Self {
+        SyncError::ConfigError(format!("JSON parsing error: {}", err))
     }
 }
 
 impl From<toml::de::Error> for SyncError {
-    fn from(error: toml::de::Error) -> Self {
-        SyncError::ConfigError(format!("TOML parsing error: {}", error))
+    fn from(err: toml::de::Error) -> Self {
+        SyncError::ConfigError(format!("TOML parsing error: {}", err))
     }
 }
 
-impl From<glob::PatternError> for SyncError {
-    fn from(error: glob::PatternError) -> Self {
-        SyncError::PatternError(format!("Glob pattern error: {}", error))
+impl From<regex::Error> for SyncError {
+    fn from(err: regex::Error) -> Self {
+        SyncError::PatternError(format!("Regex error: {}", err))
     }
 }
 
-impl SyncError {
-    pub fn is_recoverable(&self) -> bool {
-        matches!(self, 
-            SyncError::FileNotFound(_) |
-            SyncError::ConflictError(_) |
-            SyncError::ValidationError(_)
-        )
-    }
-    
-    pub fn is_permission_error(&self) -> bool {
-        matches!(self, SyncError::PermissionDenied(_))
-    }
-    
-    pub fn should_retry(&self) -> bool {
-        matches!(self, 
-            SyncError::IoError(_) |
-            SyncError::WatchError(_)
-        )
-    }
-    
-    pub fn error_code(&self) -> u32 {
-        match self {
-            SyncError::IoError(_) => 1001,
-            SyncError::ConfigError(_) => 1002,
-            SyncError::PatternError(_) => 1003,
-            SyncError::ConflictError(_) => 1004,
-            SyncError::ValidationError(_) => 1005,
-            SyncError::FileNotFound(_) => 1006,
-            SyncError::PermissionDenied(_) => 1007,
-            SyncError::InvalidPath(_) => 1008,
-            SyncError::WatchError(_) => 1009,
-            SyncError::MetadataError(_) => 1010,
-            SyncError::HistoryError(_) => 1011,
-        }
-    }
-}
-
-/// Helper function to create a permission denied error with context
-pub fn permission_denied(operation: &str, path: &str, underlying_error: &str) -> SyncError {
-    SyncError::PermissionDenied(format!(
-        "Permission denied during {}: {} ({})", 
-        operation, path, underlying_error
-    ))
-}
-
-/// Helper function to create a file not found error with context
-pub fn file_not_found(path: &str, operation: &str) -> SyncError {
-    SyncError::FileNotFound(format!(
-        "File not found during {}: {}", 
-        operation, path
-    ))
-}
-
-/// Helper function to create an invalid path error
-pub fn invalid_path(path: &str, reason: &str) -> SyncError {
-    SyncError::InvalidPath(format!(
-        "Invalid path '{}': {}", 
-        path, reason
-    ))
-}
+// Result type alias for convenience
+pub type SyncResult<T> = Result<T, SyncError>;

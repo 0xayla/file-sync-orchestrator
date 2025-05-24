@@ -1,162 +1,147 @@
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
-use notify::{Watcher, RecommendedWatcher, RecursiveMode, Event, EventKind};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+use std::collections::HashMap;
+use notify::{Watcher, RecommendedWatcher, Config, Event, EventKind, RecursiveMode};
 use crate::error::SyncError;
-use crate::patterns::PatternMatcher;
 
 #[derive(Debug, Clone)]
-pub enum WatchEvent {
-    FileCreated(PathBuf),
-    FileModified(PathBuf),
-    FileDeleted(PathBuf),
-    DirectoryCreated(PathBuf),
-    DirectoryDeleted(PathBuf),
+pub struct WatchEvent {
+    pub path: PathBuf,
+    pub kind: WatchEventKind,
+    pub timestamp: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WatchEventKind {
+    Created,
+    Modified,
+    Deleted,
+    Moved { from: PathBuf },
 }
 
 pub struct DirectoryWatcher {
-    watcher: Option<RecommendedWatcher>,
-    event_sender: Sender<WatchEvent>,
-    pattern_matcher: Arc<PatternMatcher>,
-    watched_paths: Arc<Mutex<Vec<PathBuf>>>,
-    is_initialized: Arc<Mutex<bool>>,
+    watcher: RecommendedWatcher,
+    event_tx: Sender<WatchEvent>,
+    debounce_map: Arc<Mutex<HashMap<PathBuf, Instant>>>,
+    debounce_duration: Duration,
 }
 
 impl DirectoryWatcher {
-    pub fn new(
-        event_sender: Sender<WatchEvent>,
-        pattern_matcher: PatternMatcher,
-    ) -> Result<Self, SyncError> {
-        Ok(DirectoryWatcher {
-            watcher: None,
-            event_sender,
-            pattern_matcher: Arc::new(pattern_matcher),
-            watched_paths: Arc::new(Mutex::new(Vec::new())),
-            is_initialized: Arc::new(Mutex::new(false)),
-        })
-    }
-
-    pub fn add_watch_path<P: AsRef<Path>>(&mut self, path: P) -> Result<(), SyncError> {
-        let path = path.as_ref().to_path_buf();
+    pub fn new(debounce_ms: u64) -> Result<(Self, Receiver<WatchEvent>), SyncError> {
+        let (event_tx, event_rx) = channel();
+        let debounce_map = Arc::new(Mutex::new(HashMap::new()));
+        let debounce_duration = Duration::from_millis(debounce_ms);
         
-        // Wait for initialization to complete
-        self.wait_for_initialization()?;
+        let event_tx_clone = event_tx.clone();
+        let debounce_map_clone = debounce_map.clone();
         
-        if let Some(ref mut watcher) = self.watcher {
-            watcher.watch(&path, RecursiveMode::Recursive)
-                .map_err(|e| SyncError::WatchError(format!("Failed to watch path {}: {}", path.display(), e)))?;
-            
-            let mut watched_paths = self.watched_paths.lock()
-                .map_err(|_| SyncError::LockError("Failed to acquire watched_paths lock".to_string()))?;
-            watched_paths.push(path);
-        }
-        
-        Ok(())
-    }
-
-    pub fn start(&mut self) -> Result<(), SyncError> {
-        let event_sender = self.event_sender.clone();
-        let pattern_matcher = Arc::clone(&self.pattern_matcher);
-        let is_initialized = Arc::clone(&self.is_initialized);
-        
-        let (tx, rx) = std::sync::mpsc::channel();
-        
-        let mut watcher = notify::recommended_watcher(move |result: Result<Event, notify::Error>| {
-            match result {
-                Ok(event) => {
-                    if let Err(e) = Self::handle_fs_event(event, &event_sender, &pattern_matcher) {
-                        eprintln!("Error handling filesystem event: {}", e);
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Filesystem watcher error: {}", e);
-                }
+        let watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+            if let Ok(event) = res {
+                Self::handle_raw_event(event, &event_tx_clone, &debounce_map_clone, debounce_duration);
             }
-        })
-        .map_err(|e| SyncError::WatchError(format!("Failed to create watcher: {}", e)))?;
+        }).map_err(|e| SyncError::WatcherInit(e.to_string()))?;
         
-        self.watcher = Some(watcher);
-        
-        // Mark as initialized after watcher is created
-        {
-            let mut initialized = is_initialized.lock()
-                .map_err(|_| SyncError::LockError("Failed to acquire initialization lock".to_string()))?;
-            *initialized = true;
-        }
-        
-        Ok(())
+        Ok((DirectoryWatcher {
+            watcher,
+            event_tx,
+            debounce_map,
+            debounce_duration,
+        }, event_rx))
     }
     
-    fn wait_for_initialization(&self) -> Result<(), SyncError> {
-        let mut attempts = 0;
-        const MAX_ATTEMPTS: u32 = 100;
-        const WAIT_MS: u64 = 10;
-        
-        while attempts < MAX_ATTEMPTS {
+    fn handle_raw_event(
+        event: Event,
+        tx: &Sender<WatchEvent>,
+        debounce_map: &Arc<Mutex<HashMap<PathBuf, Instant>>>,
+        debounce_duration: Duration,
+    ) {
+        for path in event.paths {
+            // Apply debouncing to prevent duplicate events
+            let now = Instant::now();
             {
-                let initialized = self.is_initialized.lock()
-                    .map_err(|_| SyncError::LockError("Failed to acquire initialization lock".to_string()))?;
-                if *initialized {
-                    return Ok(());
+                let mut map = debounce_map.lock().unwrap();
+                if let Some(last_time) = map.get(&path) {
+                    if now.duration_since(*last_time) < debounce_duration {
+                        continue; // Skip this event due to debouncing
+                    }
                 }
+                map.insert(path.clone(), now);
             }
             
-            thread::sleep(Duration::from_millis(WAIT_MS));
-            attempts += 1;
-        }
-        
-        Err(SyncError::InitializationError("Watcher initialization timeout".to_string()))
-    }
-
-    fn handle_fs_event(
-        event: Event,
-        sender: &Sender<WatchEvent>,
-        pattern_matcher: &PatternMatcher,
-    ) -> Result<(), SyncError> {
-        for path in event.paths {
-            if !pattern_matcher.should_include(&path) {
-                continue;
-            }
-
             let watch_event = match event.kind {
-                EventKind::Create(notify::event::CreateKind::File) => {
-                    WatchEvent::FileCreated(path)
-                }
-                EventKind::Create(notify::event::CreateKind::Folder) => {
-                    WatchEvent::DirectoryCreated(path)
-                }
-                EventKind::Modify(notify::event::ModifyKind::Data(_)) => {
-                    WatchEvent::FileModified(path)
-                }
-                EventKind::Remove(notify::event::RemoveKind::File) => {
-                    WatchEvent::FileDeleted(path)
-                }
-                EventKind::Remove(notify::event::RemoveKind::Folder) => {
-                    WatchEvent::DirectoryDeleted(path)
-                }
+                EventKind::Create(_) => WatchEvent {
+                    path: path.clone(),
+                    kind: WatchEventKind::Created,
+                    timestamp: now,
+                },
+                EventKind::Modify(_) => WatchEvent {
+                    path: path.clone(),
+                    kind: WatchEventKind::Modified,
+                    timestamp: now,
+                },
+                EventKind::Remove(_) => WatchEvent {
+                    path: path.clone(),
+                    kind: WatchEventKind::Deleted,
+                    timestamp: now,
+                },
+                EventKind::Other => continue, // Ignore other event types
                 _ => continue,
             };
-
-            sender.send(watch_event)
-                .map_err(|e| SyncError::ChannelError(format!("Failed to send watch event: {}", e)))?;
+            
+            // Send event in a separate thread to avoid blocking the watcher
+            let tx_clone = tx.clone();
+            std::thread::spawn(move || {
+                if let Err(_) = tx_clone.send(watch_event) {
+                    // Receiver has been dropped, silently ignore
+                }
+            });
         }
-
-        Ok(())
     }
-
-    pub fn get_watched_paths(&self) -> Result<Vec<PathBuf>, SyncError> {
-        let watched_paths = self.watched_paths.lock()
-            .map_err(|_| SyncError::LockError("Failed to acquire watched_paths lock".to_string()))?;
-        Ok(watched_paths.clone())
+    
+    pub fn watch<P: AsRef<Path>>(&mut self, path: P) -> Result<(), SyncError> {
+        self.watcher.watch(path.as_ref(), RecursiveMode::Recursive)
+            .map_err(|e| SyncError::WatcherError(format!("Failed to watch path: {}", e)))
+    }
+    
+    pub fn unwatch<P: AsRef<Path>>(&mut self, path: P) -> Result<(), SyncError> {
+        self.watcher.unwatch(path.as_ref())
+            .map_err(|e| SyncError::WatcherError(format!("Failed to unwatch path: {}", e)))
+    }
+    
+    pub fn cleanup_debounce_map(&self) {
+        let cutoff = Instant::now() - (self.debounce_duration * 10);
+        let mut map = self.debounce_map.lock().unwrap();
+        map.retain(|_, timestamp| *timestamp > cutoff);
     }
 }
 
-impl Drop for DirectoryWatcher {
-    fn drop(&mut self) {
-        if let Some(watcher) = self.watcher.take() {
-            drop(watcher);
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+    
+    #[test]
+    fn test_watcher_creation() {
+        let result = DirectoryWatcher::new(100);
+        assert!(result.is_ok());
+    }
+    
+    #[test]
+    fn test_watch_directory() {
+        let temp_dir = TempDir::new().unwrap();
+        let (mut watcher, _rx) = DirectoryWatcher::new(100).unwrap();
+        
+        let result = watcher.watch(temp_dir.path());
+        assert!(result.is_ok());
+    }
+    
+    #[test]
+    fn test_debounce_cleanup() {
+        let (watcher, _rx) = DirectoryWatcher::new(100).unwrap();
+        watcher.cleanup_debounce_map();
+        // Should not panic
     }
 }

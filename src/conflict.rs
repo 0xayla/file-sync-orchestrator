@@ -1,89 +1,189 @@
-use std::path::Path;
+use crate::error::SyncError;
+use crate::metadata::FileMetadata;
+use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::fs;
 use std::time::SystemTime;
-use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum ConflictResolution {
-    KeepLocal,
-    KeepRemote,
-    KeepBoth,
-    Manual,
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConflictType {
+    Modified,
+    Deleted,
+    Created,
+    TypeChanged,
 }
 
 #[derive(Debug, Clone)]
-pub struct FileConflict {
-    pub path: String,
-    pub local_modified: SystemTime,
-    pub remote_modified: SystemTime,
-    pub resolution: Option<ConflictResolution>,
+pub struct Conflict {
+    pub path: PathBuf,
+    pub conflict_type: ConflictType,
+    pub local_metadata: Option<FileMetadata>,
+    pub remote_metadata: Option<FileMetadata>,
+    pub detected_at: SystemTime,
 }
 
-impl FileConflict {
-    pub fn new(path: String, local_modified: SystemTime, remote_modified: SystemTime) -> Self {
-        Self {
-            path,
-            local_modified,
-            remote_modified,
-            resolution: None,
-        }
-    }
-
-    pub fn is_newer_local(&self) -> bool {
-        self.local_modified > self.remote_modified
-    }
-
-    pub fn resolve(&mut self, strategy: ConflictResolution) {
-        self.resolution = Some(strategy);
-    }
+#[derive(Debug, Clone)]
+pub enum ResolutionStrategy {
+    UseLocal,
+    UseRemote,
+    Merge,
+    Skip,
+    Prompt,
 }
 
 #[derive(Debug)]
 pub struct ConflictResolver {
-    default_strategy: ConflictResolution,
+    strategy: ResolutionStrategy,
 }
 
 impl ConflictResolver {
-    pub fn new(default_strategy: ConflictResolution) -> Self {
-        Self { default_strategy }
+    pub fn new(strategy: ResolutionStrategy) -> Self {
+        Self { strategy }
     }
 
-    pub fn detect_conflict(&self, local_path: &Path, remote_path: &Path) -> Option<FileConflict> {
-        // Placeholder for actual conflict detection logic
-        // Would check file timestamps, checksums, etc.
-        None
+    pub fn detect_conflicts(
+        &self,
+        local_files: &HashMap<PathBuf, FileMetadata>,
+        remote_files: &HashMap<PathBuf, FileMetadata>,
+    ) -> Result<Vec<Conflict>, SyncError> {
+        let mut conflicts = Vec::new();
+        let mut all_paths = std::collections::HashSet::new();
+        
+        // Collect all unique paths
+        all_paths.extend(local_files.keys());
+        all_paths.extend(remote_files.keys());
+        
+        for path in all_paths {
+            if let Some(conflict) = self.check_path_conflict(path, local_files, remote_files)? {
+                conflicts.push(conflict);
+            }
+        }
+        
+        Ok(conflicts)
     }
-
-    pub fn resolve_conflict(&self, conflict: &mut FileConflict) {
-        if conflict.resolution.is_none() {
-            conflict.resolve(self.default_strategy.clone());
+    
+    fn check_path_conflict(
+        &self,
+        path: &Path,
+        local_files: &HashMap<PathBuf, FileMetadata>,
+        remote_files: &HashMap<PathBuf, FileMetadata>,
+    ) -> Result<Option<Conflict>, SyncError> {
+        let local_meta = local_files.get(path);
+        let remote_meta = remote_files.get(path);
+        
+        match (local_meta, remote_meta) {
+            (Some(local), Some(remote)) => {
+                // Handle symlinks safely to prevent panics
+                if local.is_symlink() || remote.is_symlink() {
+                    // For symlinks, compare target paths if available
+                    match (self.safe_read_symlink(&local.path), self.safe_read_symlink(&remote.path)) {
+                        (Ok(local_target), Ok(remote_target)) => {
+                            if local_target != remote_target {
+                                return Ok(Some(Conflict {
+                                    path: path.to_path_buf(),
+                                    conflict_type: ConflictType::Modified,
+                                    local_metadata: Some(local.clone()),
+                                    remote_metadata: Some(remote.clone()),
+                                    detected_at: SystemTime::now(),
+                                }));
+                            }
+                        }
+                        _ => {
+                            // If we can't read symlink targets, treat as conflict
+                            return Ok(Some(Conflict {
+                                path: path.to_path_buf(),
+                                conflict_type: ConflictType::TypeChanged,
+                                local_metadata: Some(local.clone()),
+                                remote_metadata: Some(remote.clone()),
+                                detected_at: SystemTime::now(),
+                            }));
+                        }
+                    }
+                } else if local.is_dir() != remote.is_dir() {
+                    return Ok(Some(Conflict {
+                        path: path.to_path_buf(),
+                        conflict_type: ConflictType::TypeChanged,
+                        local_metadata: Some(local.clone()),
+                        remote_metadata: Some(remote.clone()),
+                        detected_at: SystemTime::now(),
+                    }));
+                } else if !local.is_dir() && local.hash != remote.hash {
+                    return Ok(Some(Conflict {
+                        path: path.to_path_buf(),
+                        conflict_type: ConflictType::Modified,
+                        local_metadata: Some(local.clone()),
+                        remote_metadata: Some(remote.clone()),
+                        detected_at: SystemTime::now(),
+                    }));
+                }
+            }
+            (Some(local), None) => {
+                return Ok(Some(Conflict {
+                    path: path.to_path_buf(),
+                    conflict_type: ConflictType::Deleted,
+                    local_metadata: Some(local.clone()),
+                    remote_metadata: None,
+                    detected_at: SystemTime::now(),
+                }));
+            }
+            (None, Some(remote)) => {
+                return Ok(Some(Conflict {
+                    path: path.to_path_buf(),
+                    conflict_type: ConflictType::Created,
+                    local_metadata: None,
+                    remote_metadata: Some(remote.clone()),
+                    detected_at: SystemTime::now(),
+                }));
+            }
+            (None, None) => {}
+        }
+        
+        Ok(None)
+    }
+    
+    fn safe_read_symlink(&self, path: &Path) -> Result<PathBuf, std::io::Error> {
+        if !path.is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Path is not a symlink",
+            ));
+        }
+        
+        match fs::read_link(path) {
+            Ok(target) => Ok(target),
+            Err(e) => {
+                eprintln!("Warning: Failed to read symlink {}: {}", path.display(), e);
+                Err(e)
+            }
         }
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{Duration, UNIX_EPOCH};
-
-    #[test]
-    fn test_conflict_creation() {
-        let now = UNIX_EPOCH + Duration::from_secs(1000);
-        let earlier = UNIX_EPOCH + Duration::from_secs(500);
-        
-        let conflict = FileConflict::new("test.txt".to_string(), now, earlier);
-        assert!(conflict.is_newer_local());
-        assert!(conflict.resolution.is_none());
+    
+    pub fn resolve_conflict(&self, conflict: &Conflict) -> Result<ResolutionStrategy, SyncError> {
+        match &self.strategy {
+            ResolutionStrategy::UseLocal => Ok(ResolutionStrategy::UseLocal),
+            ResolutionStrategy::UseRemote => Ok(ResolutionStrategy::UseRemote),
+            ResolutionStrategy::Merge => {
+                // Only merge regular files, use remote for others
+                if let (Some(local), Some(remote)) = (&conflict.local_metadata, &conflict.remote_metadata) {
+                    if !local.is_dir() && !remote.is_dir() && !local.is_symlink() && !remote.is_symlink() {
+                        Ok(ResolutionStrategy::Merge)
+                    } else {
+                        Ok(ResolutionStrategy::UseRemote)
+                    }
+                } else {
+                    Ok(ResolutionStrategy::UseRemote)
+                }
+            }
+            ResolutionStrategy::Skip => Ok(ResolutionStrategy::Skip),
+            ResolutionStrategy::Prompt => {
+                // For now, default to UseRemote when prompting is requested
+                // TODO: Implement interactive prompting
+                Ok(ResolutionStrategy::UseRemote)
+            }
+        }
     }
-
-    #[test]
-    fn test_conflict_resolution() {
-        let mut conflict = FileConflict::new(
-            "test.txt".to_string(),
-            UNIX_EPOCH,
-            UNIX_EPOCH,
-        );
-        
-        conflict.resolve(ConflictResolution::KeepLocal);
-        assert!(matches!(conflict.resolution, Some(ConflictResolution::KeepLocal)));
+    
+    pub fn set_strategy(&mut self, strategy: ResolutionStrategy) {
+        self.strategy = strategy;
     }
 }

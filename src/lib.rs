@@ -1,31 +1,24 @@
-//! File Sync Orchestrator Library
-//!
-//! Automated file synchronization tool with conflict resolution and selective sync patterns.
-
 pub mod config;
+pub mod patterns;
+pub mod sync;
+pub mod watcher;
 pub mod conflict;
 pub mod error;
 pub mod file_ops;
-pub mod history;
 pub mod metadata;
-pub mod patterns;
-pub mod recovery;
-pub mod sync;
+pub mod history;
 pub mod validation;
-pub mod watcher;
+pub mod recovery;
+pub mod compression;
 
 pub use config::Config;
-pub use error::{Result, SyncError};
+pub use error::SyncError;
+pub use sync::SyncOrchestrator;
+pub use watcher::FileWatcher;
 pub use patterns::PatternMatcher;
-pub use recovery::{RecoveryConfig, RecoveryManager};
-pub use sync::SyncEngine;
-pub use watcher::DirectoryWatcher;
-
-/// Current version of the library
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// Initialize the library with logging
-pub fn init_logging() -> Result<()> {
-    tracing_subscriber::fmt::init();
-    Ok(())
-}
+pub use conflict::{ConflictResolver, ConflictStrategy};
+pub use metadata::FileMetadata;
+pub use history::SyncHistory;
+pub use validation::ValidationResult;
+pub use recovery::RecoveryManager;
+pub use compression::{CompressionConfig, CompressionLevel};

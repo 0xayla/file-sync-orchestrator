@@ -1,45 +1,81 @@
 //! File Sync Orchestrator
 //!
-//! A comprehensive file synchronization tool with conflict resolution,
-//! pattern-based filtering, and real-time directory watching capabilities.
+//! A robust file synchronization tool with conflict resolution,
+//! pattern-based filtering, and real-time monitoring capabilities.
 
 pub mod config;
-pub mod patterns;
 pub mod conflict;
-pub mod sync;
-pub mod watcher;
 pub mod error;
 pub mod file_ops;
-pub mod metadata;
 pub mod history;
-pub mod validation;
-pub mod recovery;
-pub mod compression;
+pub mod metadata;
+pub mod patterns;
+pub mod pattern_utils;
 pub mod progress;
+pub mod recovery;
+pub mod sync;
+pub mod validation;
+pub mod watcher;
+pub mod compression;
 
 pub use config::Config;
-pub use patterns::{PatternMatcher, SyncPattern};
-pub use conflict::{ConflictResolver, ConflictStrategy};
-pub use sync::FileSynchronizer;
+pub use error::SyncError;
+pub use patterns::PatternConfig;
+pub use sync::SyncEngine;
 pub use watcher::DirectoryWatcher;
-pub use error::{SyncError, SyncResult};
-pub use file_ops::FileOperations;
-pub use metadata::FileMetadata;
-pub use history::SyncHistory;
-pub use validation::FileValidator;
-pub use recovery::RecoveryManager;
-pub use compression::CompressionManager;
-pub use progress::{ProgressTracker, ProgressReporter, ConsoleReporter};
 
-/// Current version of the file sync orchestrator
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Result type used throughout the crate
+pub type Result<T> = std::result::Result<T, SyncError>;
 
-/// Initialize the file sync orchestrator with default configuration
-pub fn init() -> SyncResult<Config> {
-    Config::default_config()
+/// Core synchronization functionality
+pub struct FileSyncOrchestrator {
+    config: Config,
+    sync_engine: SyncEngine,
+    watcher: DirectoryWatcher,
 }
 
-/// Create a new file synchronizer with the given configuration
-pub fn create_synchronizer(config: Config) -> SyncResult<FileSynchronizer> {
-    FileSynchronizer::new(config)
+impl FileSyncOrchestrator {
+    /// Create a new orchestrator with the given configuration
+    pub fn new(config: Config) -> Result<Self> {
+        let sync_engine = SyncEngine::new(&config)?;
+        let watcher = DirectoryWatcher::new(&config.source_dir)?;
+        
+        Ok(Self {
+            config,
+            sync_engine,
+            watcher,
+        })
+    }
+
+    /// Start the synchronization process
+    pub async fn start(&mut self) -> Result<()> {
+        // Perform initial sync
+        self.sync_engine.sync_all().await?;
+        
+        // Start watching for changes
+        self.watcher.start_watching(move |event| {
+            // Handle file system events
+            println!("File system event: {:?}", event);
+        }).await?;
+        
+        Ok(())
+    }
+
+    /// Stop the orchestrator
+    pub fn stop(&mut self) -> Result<()> {
+        self.watcher.stop()?;
+        Ok(())
+    }
+
+    /// Get current configuration
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Update configuration
+    pub fn update_config(&mut self, config: Config) -> Result<()> {
+        self.config = config;
+        self.sync_engine = SyncEngine::new(&self.config)?;
+        Ok(())
+    }
 }

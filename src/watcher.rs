@@ -1,119 +1,167 @@
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use std::collections::HashMap;
-use notify::{Watcher, RecommendedWatcher, Config, Event, EventKind, RecursiveMode};
+use std::collections::{HashMap, VecDeque};
+use notify::{Watcher, RecursiveMode, Event, EventKind, recommended_watcher};
+use tokio::sync::mpsc;
 use crate::error::SyncError;
+use crate::patterns::PatternMatcher;
+use crate::config::SyncConfig;
 
 #[derive(Debug, Clone)]
-pub struct WatchEvent {
+pub struct FileEvent {
     pub path: PathBuf,
-    pub kind: WatchEventKind,
+    pub kind: FileEventKind,
     pub timestamp: Instant,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum WatchEventKind {
+#[derive(Debug, Clone)]
+pub enum FileEventKind {
     Created,
     Modified,
     Deleted,
-    Moved { from: PathBuf },
+    Renamed { from: PathBuf, to: PathBuf },
 }
 
-pub struct DirectoryWatcher {
-    watcher: RecommendedWatcher,
-    event_tx: Sender<WatchEvent>,
-    debounce_map: Arc<Mutex<HashMap<PathBuf, Instant>>>,
+struct EventBuffer {
+    events: VecDeque<FileEvent>,
+    last_flush: Instant,
     debounce_duration: Duration,
 }
 
-impl DirectoryWatcher {
-    pub fn new(debounce_ms: u64) -> Result<(Self, Receiver<WatchEvent>), SyncError> {
-        let (event_tx, event_rx) = channel();
-        let debounce_map = Arc::new(Mutex::new(HashMap::new()));
-        let debounce_duration = Duration::from_millis(debounce_ms);
-        
-        let event_tx_clone = event_tx.clone();
-        let debounce_map_clone = debounce_map.clone();
-        
-        let watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
-            if let Ok(event) = res {
-                Self::handle_raw_event(event, &event_tx_clone, &debounce_map_clone, debounce_duration);
-            }
-        }).map_err(|e| SyncError::WatcherInit(e.to_string()))?;
-        
-        Ok((DirectoryWatcher {
-            watcher,
-            event_tx,
-            debounce_map,
+impl EventBuffer {
+    fn new(debounce_duration: Duration) -> Self {
+        Self {
+            events: VecDeque::new(),
+            last_flush: Instant::now(),
             debounce_duration,
-        }, event_rx))
-    }
-    
-    fn handle_raw_event(
-        event: Event,
-        tx: &Sender<WatchEvent>,
-        debounce_map: &Arc<Mutex<HashMap<PathBuf, Instant>>>,
-        debounce_duration: Duration,
-    ) {
-        for path in event.paths {
-            // Apply debouncing to prevent duplicate events
-            let now = Instant::now();
-            {
-                let mut map = debounce_map.lock().unwrap();
-                if let Some(last_time) = map.get(&path) {
-                    if now.duration_since(*last_time) < debounce_duration {
-                        continue; // Skip this event due to debouncing
-                    }
-                }
-                map.insert(path.clone(), now);
-            }
-            
-            let watch_event = match event.kind {
-                EventKind::Create(_) => WatchEvent {
-                    path: path.clone(),
-                    kind: WatchEventKind::Created,
-                    timestamp: now,
-                },
-                EventKind::Modify(_) => WatchEvent {
-                    path: path.clone(),
-                    kind: WatchEventKind::Modified,
-                    timestamp: now,
-                },
-                EventKind::Remove(_) => WatchEvent {
-                    path: path.clone(),
-                    kind: WatchEventKind::Deleted,
-                    timestamp: now,
-                },
-                EventKind::Other => continue, // Ignore other event types
-                _ => continue,
-            };
-            
-            // Send event in a separate thread to avoid blocking the watcher
-            let tx_clone = tx.clone();
-            std::thread::spawn(move || {
-                if let Err(_) = tx_clone.send(watch_event) {
-                    // Receiver has been dropped, silently ignore
-                }
-            });
         }
     }
-    
-    pub fn watch<P: AsRef<Path>>(&mut self, path: P) -> Result<(), SyncError> {
-        self.watcher.watch(path.as_ref(), RecursiveMode::Recursive)
-            .map_err(|e| SyncError::WatcherError(format!("Failed to watch path: {}", e)))
+
+    fn add_event(&mut self, event: FileEvent) {
+        // Remove duplicate events for the same path
+        self.events.retain(|e| e.path != event.path);
+        self.events.push_back(event);
     }
-    
-    pub fn unwatch<P: AsRef<Path>>(&mut self, path: P) -> Result<(), SyncError> {
-        self.watcher.unwatch(path.as_ref())
-            .map_err(|e| SyncError::WatcherError(format!("Failed to unwatch path: {}", e)))
+
+    fn should_flush(&self) -> bool {
+        !self.events.is_empty() && 
+        self.last_flush.elapsed() >= self.debounce_duration
     }
-    
-    pub fn cleanup_debounce_map(&self) {
-        let cutoff = Instant::now() - (self.debounce_duration * 10);
-        let mut map = self.debounce_map.lock().unwrap();
-        map.retain(|_, timestamp| *timestamp > cutoff);
+
+    fn flush(&mut self) -> Vec<FileEvent> {
+        let events = self.events.drain(..).collect();
+        self.last_flush = Instant::now();
+        events
+    }
+}
+
+pub struct DirectoryWatcher {
+    config: Arc<SyncConfig>,
+    pattern_matcher: Arc<PatternMatcher>,
+    event_buffer: Arc<Mutex<EventBuffer>>,
+    watcher: Option<Box<dyn Watcher + Send>>,
+}
+
+impl DirectoryWatcher {
+    pub fn new(config: SyncConfig, pattern_matcher: PatternMatcher) -> Self {
+        let debounce_duration = Duration::from_millis(config.debounce_ms.unwrap_or(500));
+        
+        Self {
+            config: Arc::new(config),
+            pattern_matcher: Arc::new(pattern_matcher),
+            event_buffer: Arc::new(Mutex::new(EventBuffer::new(debounce_duration))),
+            watcher: None,
+        }
+    }
+
+    pub async fn start_watching(&mut self) -> Result<mpsc::Receiver<Vec<FileEvent>>, SyncError> {
+        let (tx, rx) = mpsc::channel(1000);
+        let event_buffer = Arc::clone(&self.event_buffer);
+        let pattern_matcher = Arc::clone(&self.pattern_matcher);
+        let config = Arc::clone(&self.config);
+
+        let (notify_tx, mut notify_rx) = mpsc::channel(1000);
+
+        // Create watcher with proper error handling
+        let mut watcher = recommended_watcher(move |res: Result<Event, notify::Error>| {
+            if let Ok(event) = res {
+                let _ = notify_tx.try_send(event);
+            }
+        })
+        .map_err(|e| SyncError::WatcherError(format!("Failed to create watcher: {}", e)))?;
+
+        // Watch source directory
+        watcher.watch(&self.config.source_dir, RecursiveMode::Recursive)
+            .map_err(|e| SyncError::WatcherError(format!("Failed to watch directory: {}", e)))?;
+
+        self.watcher = Some(Box::new(watcher));
+
+        // Spawn event processing task
+        let event_buffer_clone = Arc::clone(&event_buffer);
+        let pattern_matcher_clone = Arc::clone(&pattern_matcher);
+        tokio::spawn(async move {
+            while let Some(event) = notify_rx.recv().await {
+                if let Some(file_event) = Self::convert_notify_event(event, &pattern_matcher_clone) {
+                    if let Ok(mut buffer) = event_buffer_clone.lock() {
+                        buffer.add_event(file_event);
+                    }
+                }
+            }
+        });
+
+        // Spawn debouncing task
+        let event_buffer_debounce = Arc::clone(&event_buffer);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(100));
+            
+            loop {
+                interval.tick().await;
+                
+                if let Ok(mut buffer) = event_buffer_debounce.lock() {
+                    if buffer.should_flush() {
+                        let events = buffer.flush();
+                        if !events.is_empty() {
+                            let _ = tx.send(events).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(rx)
+    }
+
+    fn convert_notify_event(
+        event: Event, 
+        pattern_matcher: &PatternMatcher
+    ) -> Option<FileEvent> {
+        let path = event.paths.first()?.clone();
+        
+        // Filter out files that don't match patterns
+        if !pattern_matcher.should_include(&path) {
+            return None;
+        }
+
+        let timestamp = Instant::now();
+        let kind = match event.kind {
+            EventKind::Create(_) => FileEventKind::Created,
+            EventKind::Modify(_) => FileEventKind::Modified,
+            EventKind::Remove(_) => FileEventKind::Deleted,
+            _ => return None,
+        };
+
+        Some(FileEvent {
+            path,
+            kind,
+            timestamp,
+        })
+    }
+
+    pub async fn stop_watching(&mut self) {
+        if let Some(mut watcher) = self.watcher.take() {
+            // Watcher will be dropped here, stopping the watching
+        }
     }
 }
 
@@ -122,26 +170,25 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
-    
-    #[test]
-    fn test_watcher_creation() {
-        let result = DirectoryWatcher::new(100);
-        assert!(result.is_ok());
-    }
-    
-    #[test]
-    fn test_watch_directory() {
-        let temp_dir = TempDir::new().unwrap();
-        let (mut watcher, _rx) = DirectoryWatcher::new(100).unwrap();
+
+    #[tokio::test]
+    async fn test_event_buffer_debouncing() {
+        let mut buffer = EventBuffer::new(Duration::from_millis(100));
+        let path = PathBuf::from("test.txt");
         
-        let result = watcher.watch(temp_dir.path());
-        assert!(result.is_ok());
-    }
-    
-    #[test]
-    fn test_debounce_cleanup() {
-        let (watcher, _rx) = DirectoryWatcher::new(100).unwrap();
-        watcher.cleanup_debounce_map();
-        // Should not panic
+        buffer.add_event(FileEvent {
+            path: path.clone(),
+            kind: FileEventKind::Created,
+            timestamp: Instant::now(),
+        });
+        
+        assert!(!buffer.should_flush());
+        
+        // Wait for debounce period
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(buffer.should_flush());
+        
+        let events = buffer.flush();
+        assert_eq!(events.len(), 1);
     }
 }

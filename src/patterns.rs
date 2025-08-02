@@ -1,185 +1,187 @@
-use std::collections::HashSet;
 use std::path::Path;
-use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use regex::Regex;
 use crate::error::SyncError;
-use crate::pattern_utils::{PatternMatcher, normalize_path};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PatternConfig {
-    pub include_patterns: Vec<String>,
-    pub exclude_patterns: Vec<String>,
-    pub case_sensitive: bool,
-    pub follow_symlinks: bool,
-    pub max_depth: Option<usize>,
+/// Trait for pattern matching implementations
+pub trait PatternMatcher {
+    fn matches(&self, path: &Path) -> bool;
+    fn is_excluded(&self, path: &Path) -> bool;
 }
 
-impl Default for PatternConfig {
-    fn default() -> Self {
-        Self {
-            include_patterns: vec!["*".to_string()],
-            exclude_patterns: Vec::new(),
-            case_sensitive: true,
-            follow_symlinks: false,
-            max_depth: None,
-        }
-    }
+#[derive(Debug, Clone)]
+pub struct GlobPattern {
+    pub pattern: String,
+    pub is_exclude: bool,
+    regex: Regex,
 }
 
-pub struct PatternFilter {
-    matcher: PatternMatcher,
-    config: PatternConfig,
-    ignored_paths: HashSet<String>,
-}
-
-impl PatternFilter {
-    pub fn new(config: PatternConfig) -> Result<Self, SyncError> {
-        let mut matcher = PatternMatcher::new();
+impl GlobPattern {
+    pub fn new(pattern: String, is_exclude: bool) -> Result<Self, SyncError> {
+        let regex_pattern = glob_to_regex(&pattern)?;
+        let regex = Regex::new(&regex_pattern)
+            .map_err(|e| SyncError::InvalidPattern(format!("Invalid regex: {}", e)))?;
         
-        // Add include patterns with normal priority
-        for pattern in &config.include_patterns {
-            let processed = if config.case_sensitive {
-                pattern.clone()
-            } else {
-                pattern.to_lowercase()
-            };
-            matcher.add_pattern(&processed, 0)?;
-        }
-        
-        // Add exclude patterns with higher priority
-        for pattern in &config.exclude_patterns {
-            let processed = if config.case_sensitive {
-                format!("!{}", pattern)
-            } else {
-                format!("!{}", pattern.to_lowercase())
-            };
-            matcher.add_pattern(&processed, 10)?;
-        }
-        
-        Ok(Self {
-            matcher,
-            config,
-            ignored_paths: HashSet::new(),
+        Ok(GlobPattern {
+            pattern,
+            is_exclude,
+            regex,
         })
     }
+}
+
+impl PatternMatcher for GlobPattern {
+    fn matches(&self, path: &Path) -> bool {
+        let path_str = path.to_string_lossy();
+        self.regex.is_match(&path_str)
+    }
     
-    pub fn should_include(&self, path: &Path) -> bool {
-        let normalized = normalize_path(path);
-        let path_str = normalized.to_string_lossy();
-        
-        // Check if path is in ignored set
-        if self.ignored_paths.contains(&path_str.to_string()) {
-            return false;
+    fn is_excluded(&self, path: &Path) -> bool {
+        self.is_exclude && self.matches(path)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PatternSet {
+    patterns: Vec<GlobPattern>,
+    cache: HashMap<String, bool>,
+}
+
+impl PatternSet {
+    pub fn new() -> Self {
+        PatternSet {
+            patterns: Vec::new(),
+            cache: HashMap::new(),
         }
-        
-        // Check depth limit
-        if let Some(max_depth) = self.config.max_depth {
-            if normalized.components().count() > max_depth {
-                return false;
-            }
-        }
-        
-        // Check symlinks
-        if !self.config.follow_symlinks && path.is_symlink() {
-            return false;
-        }
-        
-        // Apply pattern matching
-        let test_path = if self.config.case_sensitive {
-            normalized.as_path()
-        } else {
-            Path::new(&path_str.to_lowercase())
-        };
-        
-        self.matcher.matches(test_path)
     }
     
-    pub fn add_ignore_path<P: AsRef<Path>>(&mut self, path: P) {
-        let normalized = normalize_path(path.as_ref());
-        self.ignored_paths.insert(normalized.to_string_lossy().to_string());
-    }
-    
-    pub fn remove_ignore_path<P: AsRef<Path>>(&mut self, path: P) {
-        let normalized = normalize_path(path.as_ref());
-        self.ignored_paths.remove(&normalized.to_string_lossy().to_string());
-    }
-    
-    pub fn clear_ignored_paths(&mut self) {
-        self.ignored_paths.clear();
-    }
-    
-    pub fn get_matching_patterns(&self, path: &Path) -> Vec<String> {
-        let normalized = normalize_path(path);
-        let test_path = if self.config.case_sensitive {
-            normalized.as_path()
-        } else {
-            Path::new(&normalized.to_string_lossy().to_lowercase())
-        };
-        
-        self.matcher.get_matching_patterns(test_path)
-            .iter()
-            .map(|p| p.raw.clone())
-            .collect()
-    }
-    
-    pub fn update_config(&mut self, config: PatternConfig) -> Result<(), SyncError> {
-        *self = Self::new(config)?;
+    pub fn add_pattern(&mut self, pattern: String, is_exclude: bool) -> Result<(), SyncError> {
+        let glob_pattern = GlobPattern::new(pattern, is_exclude)?;
+        self.patterns.push(glob_pattern);
+        self.cache.clear(); // Invalidate cache
         Ok(())
     }
     
-    pub fn config(&self) -> &PatternConfig {
-        &self.config
+    pub fn should_sync(&mut self, path: &Path) -> bool {
+        let path_str = path.to_string_lossy().into_owned();
+        
+        if let Some(&cached_result) = self.cache.get(&path_str) {
+            return cached_result;
+        }
+        
+        let result = self.evaluate_path(path);
+        self.cache.insert(path_str, result);
+        result
+    }
+    
+    fn evaluate_path(&self, path: &Path) -> bool {
+        let mut include = false;
+        let mut exclude = false;
+        
+        for pattern in &self.patterns {
+            if pattern.matches(path) {
+                if pattern.is_exclude {
+                    exclude = true;
+                } else {
+                    include = true;
+                }
+            }
+        }
+        
+        // If no include patterns match, default to include
+        // If any exclude pattern matches, exclude
+        let has_include_patterns = self.patterns.iter().any(|p| !p.is_exclude);
+        
+        if has_include_patterns {
+            include && !exclude
+        } else {
+            !exclude
+        }
+    }
+    
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
     }
     
     pub fn pattern_count(&self) -> usize {
-        self.matcher.pattern_count()
+        self.patterns.len()
     }
+}
+
+impl PatternMatcher for PatternSet {
+    fn matches(&self, path: &Path) -> bool {
+        self.patterns.iter().any(|p| p.matches(path))
+    }
+    
+    fn is_excluded(&self, path: &Path) -> bool {
+        self.patterns.iter().any(|p| p.is_excluded(path))
+    }
+}
+
+fn glob_to_regex(glob: &str) -> Result<String, SyncError> {
+    let mut regex = String::new();
+    let mut chars = glob.chars().peekable();
+    
+    regex.push('^');
+    
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => {
+                if chars.peek() == Some(&'*') {
+                    chars.next(); // consume second *
+                    if chars.peek() == Some(&'/') {
+                        chars.next(); // consume /
+                        regex.push_str("(?:.*/)?")
+                    } else {
+                        regex.push_str(".*");
+                    }
+                } else {
+                    regex.push_str("[^/]*");
+                }
+            }
+            '?' => regex.push_str("[^/]"),
+            '[' => {
+                regex.push('[');
+                while let Some(c) = chars.next() {
+                    if c == ']' {
+                        regex.push(']');
+                        break;
+                    }
+                    regex.push(c);
+                }
+            }
+            '.' | '(' | ')' | '+' | '^' | '$' | '{' | '}' | '|' => {
+                regex.push('\\');
+                regex.push(c);
+            }
+            _ => regex.push(c),
+        }
+    }
+    
+    regex.push('$');
+    Ok(regex)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use std::path::PathBuf;
     
     #[test]
-    fn test_include_pattern() {
-        let config = PatternConfig {
-            include_patterns: vec!["*.rs".to_string()],
-            exclude_patterns: vec![],
-            ..Default::default()
-        };
-        
-        let filter = PatternFilter::new(config).unwrap();
-        
-        assert!(filter.should_include(Path::new("main.rs")));
-        assert!(!filter.should_include(Path::new("readme.txt")));
+    fn test_glob_pattern_matching() {
+        let pattern = GlobPattern::new("*.txt".to_string(), false).unwrap();
+        assert!(pattern.matches(&PathBuf::from("file.txt")));
+        assert!(!pattern.matches(&PathBuf::from("file.rs")));
     }
     
     #[test]
-    fn test_exclude_pattern() {
-        let config = PatternConfig {
-            include_patterns: vec!["*".to_string()],
-            exclude_patterns: vec!["*.tmp".to_string()],
-            ..Default::default()
-        };
+    fn test_pattern_set_evaluation() {
+        let mut set = PatternSet::new();
+        set.add_pattern("*.txt".to_string(), false).unwrap();
+        set.add_pattern("*.tmp".to_string(), true).unwrap();
         
-        let filter = PatternFilter::new(config).unwrap();
-        
-        assert!(filter.should_include(Path::new("file.txt")));
-        assert!(!filter.should_include(Path::new("temp.tmp")));
-    }
-    
-    #[test]
-    fn test_depth_limit() {
-        let config = PatternConfig {
-            include_patterns: vec!["*".to_string()],
-            exclude_patterns: vec![],
-            max_depth: Some(2),
-            ..Default::default()
-        };
-        
-        let filter = PatternFilter::new(config).unwrap();
-        
-        assert!(filter.should_include(Path::new("dir/file.txt")));
-        assert!(!filter.should_include(Path::new("dir/subdir/deep/file.txt")));
+        assert!(set.should_sync(&PathBuf::from("file.txt")));
+        assert!(!set.should_sync(&PathBuf::from("temp.tmp")));
+        assert!(!set.should_sync(&PathBuf::from("file.rs")));
     }
 }

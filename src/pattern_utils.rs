@@ -1,205 +1,171 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use crate::patterns::{PatternSet, PatternMatcher};
 use crate::error::SyncError;
 
-/// Common pattern matching utilities shared across modules
-pub struct PatternMatcher {
-    patterns: Vec<CompiledPattern>,
-}
+/// Utility functions for working with patterns
+pub struct PatternUtils;
 
-#[derive(Debug, Clone)]
-pub struct CompiledPattern {
-    pub raw: String,
-    pub regex: regex::Regex,
-    pub is_negative: bool,
-    pub priority: i32,
-}
-
-impl PatternMatcher {
-    pub fn new() -> Self {
-        Self {
-            patterns: Vec::new(),
+impl PatternUtils {
+    /// Parse patterns from a gitignore-style string
+    pub fn parse_gitignore_patterns(content: &str) -> Result<PatternSet, SyncError> {
+        let mut pattern_set = PatternSet::new();
+        
+        for line in content.lines() {
+            let line = line.trim();
+            
+            // Skip empty lines and comments
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            
+            let (pattern, is_exclude) = if line.starts_with('!') {
+                (&line[1..], false) // Negation pattern - include
+            } else {
+                (line, true) // Normal pattern - exclude
+            };
+            
+            pattern_set.add_pattern(pattern.to_string(), is_exclude)?;
+        }
+        
+        Ok(pattern_set)
+    }
+    
+    /// Create common file extension patterns
+    pub fn create_extension_filter(extensions: &[&str], exclude: bool) -> Result<PatternSet, SyncError> {
+        let mut pattern_set = PatternSet::new();
+        
+        for ext in extensions {
+            let pattern = if ext.starts_with('.') {
+                format!("**/*{}", ext)
+            } else {
+                format!("**/*.{}", ext)
+            };
+            
+            pattern_set.add_pattern(pattern, exclude)?;
+        }
+        
+        Ok(pattern_set)
+    }
+    
+    /// Create size-based filtering patterns (conceptual - would need file metadata)
+    pub fn should_sync_by_size(path: &Path, max_size_mb: u64) -> Result<bool, SyncError> {
+        match std::fs::metadata(path) {
+            Ok(metadata) => {
+                let size_mb = metadata.len() / (1024 * 1024);
+                Ok(size_mb <= max_size_mb)
+            }
+            Err(e) => Err(SyncError::IoError(e))
         }
     }
-
-    pub fn add_pattern(&mut self, pattern: &str, priority: i32) -> Result<(), SyncError> {
-        let is_negative = pattern.starts_with('!');
-        let clean_pattern = if is_negative {
-            &pattern[1..]
-        } else {
-            pattern
-        };
-
-        let regex_pattern = self.glob_to_regex(clean_pattern)?;
-        let compiled = regex::Regex::new(&regex_pattern)
-            .map_err(|e| SyncError::PatternError(format!("Invalid regex: {}", e)))?;
-
-        self.patterns.push(CompiledPattern {
-            raw: pattern.to_string(),
-            regex: compiled,
-            is_negative,
-            priority,
-        });
-
-        // Sort by priority (higher priority first)
-        self.patterns.sort_by(|a, b| b.priority.cmp(&a.priority));
+    
+    /// Optimize pattern set by removing redundant patterns
+    pub fn optimize_patterns(patterns: &mut PatternSet) {
+        // Clear cache to force re-evaluation
+        patterns.clear_cache();
+        
+        // Note: More sophisticated optimization could be implemented here
+        // such as detecting overlapping patterns, redundant exclusions, etc.
+    }
+    
+    /// Validate pattern syntax before adding to set
+    pub fn validate_pattern(pattern: &str) -> Result<(), SyncError> {
+        // Check for obviously invalid patterns
+        if pattern.is_empty() {
+            return Err(SyncError::InvalidPattern("Empty pattern".to_string()));
+        }
+        
+        if pattern.contains("//") {
+            return Err(SyncError::InvalidPattern("Double slash not allowed".to_string()));
+        }
+        
+        // Try to create a test pattern to validate regex compilation
+        crate::patterns::GlobPattern::new(pattern.to_string(), false)?;
+        
         Ok(())
     }
-
-    pub fn matches(&self, path: &Path) -> bool {
-        let path_str = path.to_string_lossy();
-        let mut matched = false;
-
-        for pattern in &self.patterns {
-            if pattern.regex.is_match(&path_str) {
-                if pattern.is_negative {
-                    return false;
-                }
-                matched = true;
-            }
-        }
-
-        matched
-    }
-
-    pub fn get_matching_patterns(&self, path: &Path) -> Vec<&CompiledPattern> {
-        let path_str = path.to_string_lossy();
-        self.patterns
-            .iter()
-            .filter(|pattern| pattern.regex.is_match(&path_str))
-            .collect()
-    }
-
-    fn glob_to_regex(&self, glob: &str) -> Result<String, SyncError> {
-        let mut regex = String::from("^");
-        let mut chars = glob.chars().peekable();
-
-        while let Some(c) = chars.next() {
-            match c {
-                '*' => {
-                    if chars.peek() == Some(&'*') {
-                        chars.next(); // consume second '*'
-                        if chars.peek() == Some(&'/') {
-                            chars.next(); // consume '/'
-                            regex.push_str("(?:.*/)?")
-                        } else {
-                            regex.push_str(".*")
-                        }
-                    } else {
-                        regex.push_str("[^/]*")
-                    }
-                }
-                '?' => regex.push_str("[^/]"),
-                '[' => {
-                    regex.push('[');
-                    while let Some(c) = chars.next() {
-                        if c == ']' {
-                            regex.push(']');
-                            break;
-                        }
-                        if c == '\\' {
-                            regex.push('\\');
-                            if let Some(escaped) = chars.next() {
-                                regex.push(escaped);
-                            }
-                        } else {
-                            regex.push(c);
-                        }
-                    }
-                }
-                '\\' => {
-                    regex.push('\\');
-                    if let Some(escaped) = chars.next() {
-                        regex.push(escaped);
-                    }
-                }
-                c if "^$(){}|+.".contains(c) => {
-                    regex.push('\\');
-                    regex.push(c);
-                }
-                c => regex.push(c),
-            }
-        }
-
-        regex.push('$');
-        Ok(regex)
-    }
-
-    pub fn clear(&mut self) {
-        self.patterns.clear();
-    }
-
-    pub fn pattern_count(&self) -> usize {
-        self.patterns.len()
-    }
 }
 
-/// Utility functions for path operations
-pub fn normalize_path(path: &Path) -> PathBuf {
-    let mut components = Vec::new();
-    
-    for component in path.components() {
-        match component {
-            std::path::Component::Normal(name) => {
-                components.push(name);
-            }
-            std::path::Component::ParentDir => {
-                components.pop();
-            }
-            std::path::Component::CurDir => {
-                // Skip current directory references
-            }
-            _ => {
-                // Keep root and prefix components as-is
-                components.clear();
-                components.push(component.as_os_str());
-            }
+/// Builder for creating complex pattern sets
+pub struct PatternBuilder {
+    pattern_set: PatternSet,
+}
+
+impl PatternBuilder {
+    pub fn new() -> Self {
+        PatternBuilder {
+            pattern_set: PatternSet::new(),
         }
     }
     
-    components.iter().collect()
+    pub fn include(mut self, pattern: &str) -> Result<Self, SyncError> {
+        PatternUtils::validate_pattern(pattern)?;
+        self.pattern_set.add_pattern(pattern.to_string(), false)?;
+        Ok(self)
+    }
+    
+    pub fn exclude(mut self, pattern: &str) -> Result<Self, SyncError> {
+        PatternUtils::validate_pattern(pattern)?;
+        self.pattern_set.add_pattern(pattern.to_string(), true)?;
+        Ok(self)
+    }
+    
+    pub fn include_extensions(mut self, extensions: &[&str]) -> Result<Self, SyncError> {
+        let ext_patterns = PatternUtils::create_extension_filter(extensions, false)?;
+        for pattern in &ext_patterns.patterns {
+            self.pattern_set.add_pattern(pattern.pattern.clone(), pattern.is_exclude)?;
+        }
+        Ok(self)
+    }
+    
+    pub fn exclude_extensions(mut self, extensions: &[&str]) -> Result<Self, SyncError> {
+        let ext_patterns = PatternUtils::create_extension_filter(extensions, true)?;
+        for pattern in &ext_patterns.patterns {
+            self.pattern_set.add_pattern(pattern.pattern.clone(), pattern.is_exclude)?;
+        }
+        Ok(self)
+    }
+    
+    pub fn build(mut self) -> PatternSet {
+        PatternUtils::optimize_patterns(&mut self.pattern_set);
+        self.pattern_set
+    }
 }
 
-/// Check if a path is within allowed boundaries
-pub fn is_path_safe(path: &Path, base: &Path) -> bool {
-    match path.canonicalize() {
-        Ok(canonical) => {
-            match base.canonicalize() {
-                Ok(canonical_base) => canonical.starts_with(canonical_base),
-                Err(_) => false,
-            }
-        }
-        Err(_) => false,
+impl Default for PatternBuilder {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
-
+    use std::path::PathBuf;
+    
     #[test]
-    fn test_simple_glob() {
-        let mut matcher = PatternMatcher::new();
-        matcher.add_pattern("*.txt", 0).unwrap();
+    fn test_gitignore_parsing() {
+        let gitignore_content = r#"
+# Comments are ignored
+*.tmp
+*.log
+!important.log
+        "#;
         
-        assert!(matcher.matches(Path::new("file.txt")));
-        assert!(!matcher.matches(Path::new("file.rs")));
+        let pattern_set = PatternUtils::parse_gitignore_patterns(gitignore_content).unwrap();
+        assert_eq!(pattern_set.pattern_count(), 3);
     }
-
+    
     #[test]
-    fn test_negative_pattern() {
-        let mut matcher = PatternMatcher::new();
-        matcher.add_pattern("*", 0).unwrap();
-        matcher.add_pattern("!*.log", 1).unwrap();
-        
-        assert!(matcher.matches(Path::new("file.txt")));
-        assert!(!matcher.matches(Path::new("error.log")));
-    }
-
-    #[test]
-    fn test_path_normalization() {
-        let path = Path::new("./dir/../file.txt");
-        let normalized = normalize_path(path);
-        assert_eq!(normalized, Path::new("file.txt"));
+    fn test_pattern_builder() {
+        let pattern_set = PatternBuilder::new()
+            .include("*.rs")
+            .unwrap()
+            .exclude("target/**")
+            .unwrap()
+            .exclude_extensions(&[".tmp", ".log"])
+            .unwrap()
+            .build();
+            
+        assert!(pattern_set.pattern_count() > 0);
     }
 }

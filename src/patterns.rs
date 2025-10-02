@@ -1,187 +1,182 @@
-use std::path::Path;
 use std::collections::HashMap;
+use std::path::Path;
 use regex::Regex;
-use crate::error::SyncError;
+use once_cell::sync::Lazy;
+use std::sync::RwLock;
 
-/// Trait for pattern matching implementations
-pub trait PatternMatcher {
-    fn matches(&self, path: &Path) -> bool;
-    fn is_excluded(&self, path: &Path) -> bool;
+#[derive(Debug, Clone)]
+pub enum PatternType {
+    Glob(String),
+    Regex(String),
+    Extension(String),
+    Exact(String),
 }
 
 #[derive(Debug, Clone)]
-pub struct GlobPattern {
-    pub pattern: String,
-    pub is_exclude: bool,
-    regex: Regex,
-}
-
-impl GlobPattern {
-    pub fn new(pattern: String, is_exclude: bool) -> Result<Self, SyncError> {
-        let regex_pattern = glob_to_regex(&pattern)?;
-        let regex = Regex::new(&regex_pattern)
-            .map_err(|e| SyncError::InvalidPattern(format!("Invalid regex: {}", e)))?;
-        
-        Ok(GlobPattern {
-            pattern,
-            is_exclude,
-            regex,
-        })
-    }
-}
-
-impl PatternMatcher for GlobPattern {
-    fn matches(&self, path: &Path) -> bool {
-        let path_str = path.to_string_lossy();
-        self.regex.is_match(&path_str)
-    }
-    
-    fn is_excluded(&self, path: &Path) -> bool {
-        self.is_exclude && self.matches(path)
-    }
+pub struct Pattern {
+    pub pattern_type: PatternType,
+    pub include: bool,
+    pub priority: i32,
 }
 
 #[derive(Debug, Clone)]
-pub struct PatternSet {
-    patterns: Vec<GlobPattern>,
-    cache: HashMap<String, bool>,
+pub struct PatternMatcher {
+    patterns: Vec<Pattern>,
+    compiled_cache: HashMap<String, CompiledPattern>,
 }
 
-impl PatternSet {
+#[derive(Debug, Clone)]
+enum CompiledPattern {
+    Regex(Regex),
+    Glob(glob::Pattern),
+    Simple(String),
+}
+
+// Global cache for expensive pattern compilations
+static PATTERN_CACHE: Lazy<RwLock<HashMap<String, CompiledPattern>>> = Lazy::new(|| {
+    RwLock::new(HashMap::new())
+});
+
+impl PatternMatcher {
     pub fn new() -> Self {
-        PatternSet {
+        Self {
             patterns: Vec::new(),
-            cache: HashMap::new(),
+            compiled_cache: HashMap::new(),
         }
     }
-    
-    pub fn add_pattern(&mut self, pattern: String, is_exclude: bool) -> Result<(), SyncError> {
-        let glob_pattern = GlobPattern::new(pattern, is_exclude)?;
-        self.patterns.push(glob_pattern);
-        self.cache.clear(); // Invalidate cache
-        Ok(())
+
+    pub fn add_pattern(&mut self, pattern: Pattern) {
+        self.patterns.push(pattern);
+        // Sort by priority (higher first)
+        self.patterns.sort_by(|a, b| b.priority.cmp(&a.priority));
     }
-    
-    pub fn should_sync(&mut self, path: &Path) -> bool {
-        let path_str = path.to_string_lossy().into_owned();
+
+    pub fn should_include<P: AsRef<Path>>(&mut self, path: P) -> bool {
+        let path = path.as_ref();
+        let path_str = path.to_string_lossy();
         
-        if let Some(&cached_result) = self.cache.get(&path_str) {
-            return cached_result;
+        // Default to include if no patterns
+        if self.patterns.is_empty() {
+            return true;
         }
-        
-        let result = self.evaluate_path(path);
-        self.cache.insert(path_str, result);
-        result
-    }
-    
-    fn evaluate_path(&self, path: &Path) -> bool {
-        let mut include = false;
-        let mut exclude = false;
-        
+
+        // Find the highest priority matching pattern
         for pattern in &self.patterns {
-            if pattern.matches(path) {
-                if pattern.is_exclude {
-                    exclude = true;
-                } else {
-                    include = true;
+            if self.matches_pattern(pattern, &path_str) {
+                return pattern.include;
+            }
+        }
+
+        // Default behavior: include if no explicit exclusion
+        true
+    }
+
+    fn matches_pattern(&mut self, pattern: &Pattern, path: &str) -> bool {
+        match &pattern.pattern_type {
+            PatternType::Exact(exact) => path == exact,
+            PatternType::Extension(ext) => {
+                path.ends_with(&format!(".{}", ext))
+            },
+            PatternType::Glob(glob_pattern) => {
+                self.match_glob(glob_pattern, path)
+            },
+            PatternType::Regex(regex_pattern) => {
+                self.match_regex(regex_pattern, path)
+            },
+        }
+    }
+
+    fn match_glob(&mut self, pattern: &str, path: &str) -> bool {
+        // Try local cache first
+        if let Some(compiled) = self.compiled_cache.get(pattern) {
+            if let CompiledPattern::Glob(glob) = compiled {
+                return glob.matches(path);
+            }
+        }
+
+        // Try global cache
+        if let Ok(cache) = PATTERN_CACHE.read() {
+            if let Some(compiled) = cache.get(pattern) {
+                if let CompiledPattern::Glob(glob) = compiled {
+                    // Store in local cache for faster access
+                    self.compiled_cache.insert(pattern.to_string(), compiled.clone());
+                    return glob.matches(path);
                 }
             }
         }
-        
-        // If no include patterns match, default to include
-        // If any exclude pattern matches, exclude
-        let has_include_patterns = self.patterns.iter().any(|p| !p.is_exclude);
-        
-        if has_include_patterns {
-            include && !exclude
-        } else {
-            !exclude
+
+        // Compile and cache
+        match glob::Pattern::new(pattern) {
+            Ok(compiled_glob) => {
+                let compiled = CompiledPattern::Glob(compiled_glob.clone());
+                
+                // Store in both caches
+                self.compiled_cache.insert(pattern.to_string(), compiled.clone());
+                if let Ok(mut cache) = PATTERN_CACHE.write() {
+                    cache.insert(pattern.to_string(), compiled);
+                }
+                
+                compiled_glob.matches(path)
+            },
+            Err(_) => false,
         }
     }
-    
-    pub fn clear_cache(&mut self) {
-        self.cache.clear();
+
+    fn match_regex(&mut self, pattern: &str, path: &str) -> bool {
+        // Try local cache first
+        if let Some(compiled) = self.compiled_cache.get(pattern) {
+            if let CompiledPattern::Regex(regex) = compiled {
+                return regex.is_match(path);
+            }
+        }
+
+        // Try global cache
+        if let Ok(cache) = PATTERN_CACHE.read() {
+            if let Some(compiled) = cache.get(pattern) {
+                if let CompiledPattern::Regex(regex) = compiled {
+                    // Store in local cache for faster access
+                    self.compiled_cache.insert(pattern.to_string(), compiled.clone());
+                    return regex.is_match(path);
+                }
+            }
+        }
+
+        // Compile and cache
+        match Regex::new(pattern) {
+            Ok(compiled_regex) => {
+                let compiled = CompiledPattern::Regex(compiled_regex.clone());
+                
+                // Store in both caches
+                self.compiled_cache.insert(pattern.to_string(), compiled.clone());
+                if let Ok(mut cache) = PATTERN_CACHE.write() {
+                    cache.insert(pattern.to_string(), compiled);
+                }
+                
+                compiled_regex.is_match(path)
+            },
+            Err(_) => false,
+        }
     }
-    
-    pub fn pattern_count(&self) -> usize {
+
+    pub fn filter_paths<P: AsRef<Path>>(&mut self, paths: Vec<P>) -> Vec<P> {
+        paths.into_iter()
+            .filter(|path| self.should_include(path))
+            .collect()
+    }
+
+    pub fn get_pattern_count(&self) -> usize {
         self.patterns.len()
     }
-}
 
-impl PatternMatcher for PatternSet {
-    fn matches(&self, path: &Path) -> bool {
-        self.patterns.iter().any(|p| p.matches(path))
-    }
-    
-    fn is_excluded(&self, path: &Path) -> bool {
-        self.patterns.iter().any(|p| p.is_excluded(path))
-    }
-}
-
-fn glob_to_regex(glob: &str) -> Result<String, SyncError> {
-    let mut regex = String::new();
-    let mut chars = glob.chars().peekable();
-    
-    regex.push('^');
-    
-    while let Some(c) = chars.next() {
-        match c {
-            '*' => {
-                if chars.peek() == Some(&'*') {
-                    chars.next(); // consume second *
-                    if chars.peek() == Some(&'/') {
-                        chars.next(); // consume /
-                        regex.push_str("(?:.*/)?")
-                    } else {
-                        regex.push_str(".*");
-                    }
-                } else {
-                    regex.push_str("[^/]*");
-                }
-            }
-            '?' => regex.push_str("[^/]"),
-            '[' => {
-                regex.push('[');
-                while let Some(c) = chars.next() {
-                    if c == ']' {
-                        regex.push(']');
-                        break;
-                    }
-                    regex.push(c);
-                }
-            }
-            '.' | '(' | ')' | '+' | '^' | '$' | '{' | '}' | '|' => {
-                regex.push('\\');
-                regex.push(c);
-            }
-            _ => regex.push(c),
+    pub fn clear_cache(&mut self) {
+        self.compiled_cache.clear();
+        if let Ok(mut cache) = PATTERN_CACHE.write() {
+            cache.clear();
         }
     }
-    
-    regex.push('$');
-    Ok(regex)
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-    
-    #[test]
-    fn test_glob_pattern_matching() {
-        let pattern = GlobPattern::new("*.txt".to_string(), false).unwrap();
-        assert!(pattern.matches(&PathBuf::from("file.txt")));
-        assert!(!pattern.matches(&PathBuf::from("file.rs")));
-    }
-    
-    #[test]
-    fn test_pattern_set_evaluation() {
-        let mut set = PatternSet::new();
-        set.add_pattern("*.txt".to_string(), false).unwrap();
-        set.add_pattern("*.tmp".to_string(), true).unwrap();
-        
-        assert!(set.should_sync(&PathBuf::from("file.txt")));
-        assert!(!set.should_sync(&PathBuf::from("temp.tmp")));
-        assert!(!set.should_sync(&PathBuf::from("file.rs")));
+    // Lazy evaluation for batch operations
+    pub fn create_filter<'a>(&'a mut self) -> impl FnMut(&Path) -> bool + 'a {
+        move |path| self.should_include(path)
     }
 }

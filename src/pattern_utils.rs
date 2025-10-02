@@ -1,171 +1,164 @@
+use crate::patterns::{Pattern, PatternType, PatternMatcher};
 use std::path::Path;
-use crate::patterns::{PatternSet, PatternMatcher};
-use crate::error::SyncError;
+use std::collections::HashSet;
 
-/// Utility functions for working with patterns
-pub struct PatternUtils;
+/// Utility functions for pattern operations and optimizations
 
-impl PatternUtils {
-    /// Parse patterns from a gitignore-style string
-    pub fn parse_gitignore_patterns(content: &str) -> Result<PatternSet, SyncError> {
-        let mut pattern_set = PatternSet::new();
+#[derive(Debug, Clone)]
+pub struct PatternStats {
+    pub total_patterns: usize,
+    pub include_patterns: usize,
+    pub exclude_patterns: usize,
+    pub regex_patterns: usize,
+    pub glob_patterns: usize,
+    pub extension_patterns: usize,
+    pub exact_patterns: usize,
+}
+
+pub fn analyze_patterns(matcher: &PatternMatcher) -> PatternStats {
+    let patterns = &matcher.patterns;
+    
+    PatternStats {
+        total_patterns: patterns.len(),
+        include_patterns: patterns.iter().filter(|p| p.include).count(),
+        exclude_patterns: patterns.iter().filter(|p| !p.include).count(),
+        regex_patterns: patterns.iter().filter(|p| matches!(p.pattern_type, PatternType::Regex(_))).count(),
+        glob_patterns: patterns.iter().filter(|p| matches!(p.pattern_type, PatternType::Glob(_))).count(),
+        extension_patterns: patterns.iter().filter(|p| matches!(p.pattern_type, PatternType::Extension(_))).count(),
+        exact_patterns: patterns.iter().filter(|p| matches!(p.pattern_type, PatternType::Exact(_))).count(),
+    }
+}
+
+/// Optimize pattern order based on expected performance
+pub fn optimize_pattern_order(patterns: &mut Vec<Pattern>) {
+    patterns.sort_by(|a, b| {
+        // First sort by priority
+        let priority_cmp = b.priority.cmp(&a.priority);
+        if priority_cmp != std::cmp::Ordering::Equal {
+            return priority_cmp;
+        }
         
-        for line in content.lines() {
-            let line = line.trim();
-            
-            // Skip empty lines and comments
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+        // Then by performance characteristics
+        let a_weight = pattern_performance_weight(&a.pattern_type);
+        let b_weight = pattern_performance_weight(&b.pattern_type);
+        a_weight.cmp(&b_weight)
+    });
+}
+
+fn pattern_performance_weight(pattern_type: &PatternType) -> u8 {
+    match pattern_type {
+        PatternType::Exact(_) => 1,      // Fastest
+        PatternType::Extension(_) => 2,   // Very fast
+        PatternType::Glob(_) => 3,        // Moderate
+        PatternType::Regex(_) => 4,       // Potentially slowest
+    }
+}
+
+/// Check for conflicting patterns that might cause unexpected behavior
+pub fn detect_pattern_conflicts(patterns: &[Pattern]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    
+    // Check for contradictory patterns
+    for (i, pattern_a) in patterns.iter().enumerate() {
+        for pattern_b in patterns.iter().skip(i + 1) {
+            if pattern_a.priority == pattern_b.priority {
+                if patterns_overlap(&pattern_a.pattern_type, &pattern_b.pattern_type) {
+                    if pattern_a.include != pattern_b.include {
+                        warnings.push(format!(
+                            "Conflicting patterns with same priority: {:?} vs {:?}",
+                            pattern_a.pattern_type, pattern_b.pattern_type
+                        ));
+                    }
+                }
             }
-            
-            let (pattern, is_exclude) = if line.starts_with('!') {
-                (&line[1..], false) // Negation pattern - include
-            } else {
-                (line, true) // Normal pattern - exclude
-            };
-            
-            pattern_set.add_pattern(pattern.to_string(), is_exclude)?;
-        }
-        
-        Ok(pattern_set)
-    }
-    
-    /// Create common file extension patterns
-    pub fn create_extension_filter(extensions: &[&str], exclude: bool) -> Result<PatternSet, SyncError> {
-        let mut pattern_set = PatternSet::new();
-        
-        for ext in extensions {
-            let pattern = if ext.starts_with('.') {
-                format!("**/*{}", ext)
-            } else {
-                format!("**/*.{}", ext)
-            };
-            
-            pattern_set.add_pattern(pattern, exclude)?;
-        }
-        
-        Ok(pattern_set)
-    }
-    
-    /// Create size-based filtering patterns (conceptual - would need file metadata)
-    pub fn should_sync_by_size(path: &Path, max_size_mb: u64) -> Result<bool, SyncError> {
-        match std::fs::metadata(path) {
-            Ok(metadata) => {
-                let size_mb = metadata.len() / (1024 * 1024);
-                Ok(size_mb <= max_size_mb)
-            }
-            Err(e) => Err(SyncError::IoError(e))
         }
     }
     
-    /// Optimize pattern set by removing redundant patterns
-    pub fn optimize_patterns(patterns: &mut PatternSet) {
-        // Clear cache to force re-evaluation
-        patterns.clear_cache();
-        
-        // Note: More sophisticated optimization could be implemented here
-        // such as detecting overlapping patterns, redundant exclusions, etc.
-    }
-    
-    /// Validate pattern syntax before adding to set
-    pub fn validate_pattern(pattern: &str) -> Result<(), SyncError> {
-        // Check for obviously invalid patterns
-        if pattern.is_empty() {
-            return Err(SyncError::InvalidPattern("Empty pattern".to_string()));
-        }
-        
-        if pattern.contains("//") {
-            return Err(SyncError::InvalidPattern("Double slash not allowed".to_string()));
-        }
-        
-        // Try to create a test pattern to validate regex compilation
-        crate::patterns::GlobPattern::new(pattern.to_string(), false)?;
-        
-        Ok(())
+    warnings
+}
+
+fn patterns_overlap(pattern_a: &PatternType, pattern_b: &PatternType) -> bool {
+    match (pattern_a, pattern_b) {
+        (PatternType::Exact(a), PatternType::Exact(b)) => a == b,
+        (PatternType::Extension(a), PatternType::Extension(b)) => a == b,
+        // For glob and regex, we'd need more sophisticated analysis
+        // For now, assume they might overlap
+        (PatternType::Glob(_), _) | (_, PatternType::Glob(_)) => true,
+        (PatternType::Regex(_), _) | (_, PatternType::Regex(_)) => true,
+        _ => false,
     }
 }
 
-/// Builder for creating complex pattern sets
-pub struct PatternBuilder {
-    pattern_set: PatternSet,
+/// Extract unique file extensions from a list of paths
+pub fn extract_extensions<P: AsRef<Path>>(paths: &[P]) -> HashSet<String> {
+    paths.iter()
+        .filter_map(|path| {
+            path.as_ref()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.to_lowercase())
+        })
+        .collect()
 }
 
-impl PatternBuilder {
-    pub fn new() -> Self {
-        PatternBuilder {
-            pattern_set: PatternSet::new(),
-        }
-    }
-    
-    pub fn include(mut self, pattern: &str) -> Result<Self, SyncError> {
-        PatternUtils::validate_pattern(pattern)?;
-        self.pattern_set.add_pattern(pattern.to_string(), false)?;
-        Ok(self)
-    }
-    
-    pub fn exclude(mut self, pattern: &str) -> Result<Self, SyncError> {
-        PatternUtils::validate_pattern(pattern)?;
-        self.pattern_set.add_pattern(pattern.to_string(), true)?;
-        Ok(self)
-    }
-    
-    pub fn include_extensions(mut self, extensions: &[&str]) -> Result<Self, SyncError> {
-        let ext_patterns = PatternUtils::create_extension_filter(extensions, false)?;
-        for pattern in &ext_patterns.patterns {
-            self.pattern_set.add_pattern(pattern.pattern.clone(), pattern.is_exclude)?;
-        }
-        Ok(self)
-    }
-    
-    pub fn exclude_extensions(mut self, extensions: &[&str]) -> Result<Self, SyncError> {
-        let ext_patterns = PatternUtils::create_extension_filter(extensions, true)?;
-        for pattern in &ext_patterns.patterns {
-            self.pattern_set.add_pattern(pattern.pattern.clone(), pattern.is_exclude)?;
-        }
-        Ok(self)
-    }
-    
-    pub fn build(mut self) -> PatternSet {
-        PatternUtils::optimize_patterns(&mut self.pattern_set);
-        self.pattern_set
-    }
+/// Create common patterns for typical use cases
+pub fn create_common_patterns() -> Vec<Pattern> {
+    vec![
+        // System files (exclude)
+        Pattern {
+            pattern_type: PatternType::Glob(".*".to_string()),
+            include: false,
+            priority: 100,
+        },
+        Pattern {
+            pattern_type: PatternType::Exact("Thumbs.db".to_string()),
+            include: false,
+            priority: 100,
+        },
+        Pattern {
+            pattern_type: PatternType::Exact(".DS_Store".to_string()),
+            include: false,
+            priority: 100,
+        },
+        // Temporary files (exclude)
+        Pattern {
+            pattern_type: PatternType::Glob("*.tmp".to_string()),
+            include: false,
+            priority: 90,
+        },
+        Pattern {
+            pattern_type: PatternType::Glob("*~".to_string()),
+            include: false,
+            priority: 90,
+        },
+        // Build artifacts (exclude)
+        Pattern {
+            pattern_type: PatternType::Glob("target/**".to_string()),
+            include: false,
+            priority: 80,
+        },
+        Pattern {
+            pattern_type: PatternType::Glob("node_modules/**".to_string()),
+            include: false,
+            priority: 80,
+        },
+    ]
 }
 
-impl Default for PatternBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
+/// Benchmark pattern matching performance
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
+pub fn benchmark_pattern_performance<P: AsRef<Path>>(
+    matcher: &mut PatternMatcher,
+    test_paths: &[P],
+    iterations: usize,
+) -> std::time::Duration {
+    let start = std::time::Instant::now();
     
-    #[test]
-    fn test_gitignore_parsing() {
-        let gitignore_content = r#"
-# Comments are ignored
-*.tmp
-*.log
-!important.log
-        "#;
-        
-        let pattern_set = PatternUtils::parse_gitignore_patterns(gitignore_content).unwrap();
-        assert_eq!(pattern_set.pattern_count(), 3);
+    for _ in 0..iterations {
+        for path in test_paths {
+            matcher.should_include(path);
+        }
     }
     
-    #[test]
-    fn test_pattern_builder() {
-        let pattern_set = PatternBuilder::new()
-            .include("*.rs")
-            .unwrap()
-            .exclude("target/**")
-            .unwrap()
-            .exclude_extensions(&[".tmp", ".log"])
-            .unwrap()
-            .build();
-            
-        assert!(pattern_set.pattern_count() > 0);
-    }
+    start.elapsed()
 }

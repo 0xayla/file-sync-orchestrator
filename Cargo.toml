@@ -1,23 +1,75 @@
 [package]
 name = "file-sync-orchestrator"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
+authors = ["Your Name <your.email@example.com>"]
+license = "MIT OR Apache-2.0"
+description = "Automated file synchronization tool with conflict resolution and selective sync patterns"
+repository = "https://github.com/yourusername/file-sync-orchestrator"
+keywords = ["sync", "files", "backup", "orchestration", "automation"]
+categories = ["filesystem", "command-line-utilities"]
+readme = "README.md"
 
 [dependencies]
 tokio = { version = "1.0", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-toml = "0.8"
-sha2 = "0.10"
-chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.0", features = ["derive"] }
 notify = "6.0"
-regex = "1.5"
+sha2 = "0.10"
+glob = "0.3"
+regex = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+futures = "0.3"
+async-trait = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1.0"
 thiserror = "1.0"
-clap = { version = "4.0", features = ["derive"] }
-log = "0.4"
-env_logger = "0.10"
 flate2 = "1.0"
+walkdir = "2.0"
+md5 = "0.7"
+atomic-counter = "1.0"
+indicatif = { version = "0.17", features = ["rayon"] }
+crossbeam-channel = "0.5"
+rayon = "1.7"
+bincode = "1.3"
+memmap2 = "0.7"
 
 [dev-dependencies]
 tempfile = "3.0"
+proptest = "1.0"
+criterion = { version = "0.5", features = ["html_reports"] }
+mockall = "0.11"
+tokio-test = "0.4"
+
+[[bin]]
+name = "file-sync-orchestrator"
+path = "src/main.rs"
+
+[[bench]]
+name = "sync_performance"
+harness = false
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 0
+debug = true
+strip = false
+
+[features]
+default = ["compression", "encryption", "ui"]
+compression = ["flate2"]
+encryption = []
+ui = ["indicatif"]
+benchmarks = ["criterion"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
